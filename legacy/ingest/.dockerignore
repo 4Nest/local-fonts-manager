@@ -2,6 +2,7 @@
 !Dockerfile
 !font_ingest.py
 !classification.py
+!script_probes.py
 !metadata.py
 !health.py
 !test_ingest.py
