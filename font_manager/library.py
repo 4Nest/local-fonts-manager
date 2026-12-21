@@ -112,20 +112,6 @@ class Library:
                         family, filename, vendor, language, names, path, search,
                         content='fonts', content_rowid='rowid', tokenize='trigram'
                     );
-                    CREATE TRIGGER IF NOT EXISTS fonts_ai AFTER INSERT ON fonts BEGIN
-                        INSERT INTO fonts_fts(rowid, family, filename, vendor, language, names, path, search)
-                        VALUES (new.rowid, new.family, new.filename, new.vendor, new.language, new.names, new.path, new.search);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS fonts_ad AFTER DELETE ON fonts BEGIN
-                        INSERT INTO fonts_fts(fonts_fts, rowid, family, filename, vendor, language, names, path, search)
-                        VALUES ('delete', old.rowid, old.family, old.filename, old.vendor, old.language, old.names, old.path, old.search);
-                    END;
-                    CREATE TRIGGER IF NOT EXISTS fonts_au AFTER UPDATE ON fonts BEGIN
-                        INSERT INTO fonts_fts(fonts_fts, rowid, family, filename, vendor, language, names, path, search)
-                        VALUES ('delete', old.rowid, old.family, old.filename, old.vendor, old.language, old.names, old.path, old.search);
-                        INSERT INTO fonts_fts(rowid, family, filename, vendor, language, names, path, search)
-                        VALUES (new.rowid, new.family, new.filename, new.vendor, new.language, new.names, new.path, new.search);
-                    END;
                 """)
                 # Seed once; later edits and resets persist independently of container env.
                 connection.execute(
@@ -147,9 +133,15 @@ class Library:
                             "INSERT OR IGNORE INTO font_tags(tag, font_id) VALUES(?,?)", tag_pairs
                         )
                     connection.execute("INSERT OR REPLACE INTO settings VALUES('tags_indexed_v1','1')")
-                # 一次性平滑迁移：升级旧库 search 归一化并重建 FTS5
+                # 一次性平滑迁移：必须先移除 FTS 触发器再更新旧库 search 并 rebuild，
+                # 否则对空 FTS5 外部内容表执行 AFTER UPDATE delete 会触发 malformed 错误。
                 fts_ver = connection.execute("SELECT value FROM settings WHERE key='fts_version'").fetchone()
                 if not fts_ver or fts_ver[0] != "2":
+                    connection.executescript("""
+                        DROP TRIGGER IF EXISTS fonts_ai;
+                        DROP TRIGGER IF EXISTS fonts_ad;
+                        DROP TRIGGER IF EXISTS fonts_au;
+                    """)
                     existing_rows = connection.execute(
                         "SELECT id, path, family, vendor, language, names FROM fonts"
                     ).fetchall()
@@ -166,6 +158,23 @@ class Library:
                         connection.executemany("UPDATE fonts SET search=? WHERE id=?", updates)
                     connection.execute("INSERT INTO fonts_fts(fonts_fts) VALUES('rebuild')")
                     connection.execute("INSERT OR REPLACE INTO settings VALUES('fts_version','2')")
+                # 迁移完成后再确保 FTS5 同步触发器就绪
+                connection.executescript("""
+                    CREATE TRIGGER IF NOT EXISTS fonts_ai AFTER INSERT ON fonts BEGIN
+                        INSERT INTO fonts_fts(rowid, family, filename, vendor, language, names, path, search)
+                        VALUES (new.rowid, new.family, new.filename, new.vendor, new.language, new.names, new.path, new.search);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS fonts_ad AFTER DELETE ON fonts BEGIN
+                        INSERT INTO fonts_fts(fonts_fts, rowid, family, filename, vendor, language, names, path, search)
+                        VALUES ('delete', old.rowid, old.family, old.filename, old.vendor, old.language, old.names, old.path, old.search);
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS fonts_au AFTER UPDATE ON fonts BEGIN
+                        INSERT INTO fonts_fts(fonts_fts, rowid, family, filename, vendor, language, names, path, search)
+                        VALUES ('delete', old.rowid, old.family, old.filename, old.vendor, old.language, old.names, old.path, old.search);
+                        INSERT INTO fonts_fts(rowid, family, filename, vendor, language, names, path, search)
+                        VALUES (new.rowid, new.family, new.filename, new.vendor, new.language, new.names, new.path, new.search);
+                    END;
+                """)
         finally:
             connection.close()
 

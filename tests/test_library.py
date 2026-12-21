@@ -247,3 +247,55 @@ def test_fts_search_t2s_compact_relevance_sort_and_contains(tmp_path):
     s3 = service.status()
     assert {t["name"] for t in s3["tags"]} == {"标题", "正文字体"}
     assert service.search(tag="标题")["total"] == 1
+
+
+def test_legacy_sqlite_migrates_cleanly_to_fts5_and_font_tags(tmp_path):
+    import sqlite3
+
+    from font_manager.config import Settings
+
+    root = tmp_path / "fonts"
+    state = tmp_path / "state"
+    (root / "完整包").mkdir(parents=True)
+    state.mkdir(parents=True)
+    db_path = state / "library.sqlite3"
+    # 构造旧版本库：含存量 fonts 与 annotations，无 fonts_fts / font_tags / fts_version
+    con = sqlite3.connect(db_path)
+    with con:
+        con.executescript("""
+            CREATE TABLE fonts (
+                id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, family TEXT NOT NULL,
+                filename TEXT NOT NULL, vendor TEXT NOT NULL, language TEXT NOT NULL,
+                format TEXT NOT NULL, size INTEGER NOT NULL, names TEXT NOT NULL, search TEXT NOT NULL
+            );
+            CREATE TABLE annotations (
+                font_id TEXT PRIMARY KEY, favorite INTEGER NOT NULL DEFAULT 0,
+                tags TEXT NOT NULL DEFAULT '[]', note TEXT NOT NULL DEFAULT '', updated REAL
+            );
+            CREATE TABLE collections (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL);
+            CREATE TABLE members (
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                font_id TEXT NOT NULL, PRIMARY KEY(collection_id, font_id)
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        con.execute(
+            "INSERT INTO fonts VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                "legacy001", "完整包/方正/简繁/方正蘭亭黑/FZLanTing.ttf", "方正蘭亭黑",
+                "FZLanTing.ttf", "Founder Type（方正）", "简繁", "TTF", 123456,
+                "FZLanTingHei", "完整包/方正/简繁/方正蘭亭黑/fzlanting.ttf 方正蘭亭黑",
+            ),
+        )
+        con.execute(
+            "INSERT INTO annotations VALUES('legacy001', 1, '[\"字幕\",\"标题\"]', '老备注', 1.0)"
+        )
+        con.execute("INSERT INTO settings VALUES('api_token', 'existing-token-123456')")
+    con.close()
+
+    # 用新版 Library 打开旧库，必须零错误平滑迁移且支持简繁互通与标签筛选
+    migrated = Library(Settings(root=root, state=state))
+    assert migrated.api_token() == "existing-token-123456"
+    assert migrated.search("方正兰亭")["total"] == 1
+    assert migrated.search(tag="字幕")["total"] == 1
+    assert migrated.search(favorite=True)["total"] == 1
