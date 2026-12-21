@@ -30,6 +30,7 @@ import uuid
 import classification
 import health
 import metadata
+import script_probes
 from fontTools.ttLib import TTFont
 from PIL import ImageFont
 
@@ -134,20 +135,53 @@ def identity(path):
     return (stat.st_size, stat.st_mtime_ns, stat.st_ino)
 
 
-def fingerprint(path, full=True):
+def file_sha256(path):
+    """单趟 C 加速完整 SHA-256 计算，不额外 seek 抽样。"""
     before = identity(path)
-    digest = hashlib.sha256()
-    sample = hashlib.sha256()
     with path.open('rb') as stream:
-        if full:
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-        for offset in sorted({0, max(0, before[0] // 2 - 32768), max(0, before[0] - 65536)}):
-            stream.seek(offset)
-            sample.update(stream.read(65536))
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     if identity(path) != before:
         raise OSError('文件在读取过程中变化：' + str(path))
-    return before, digest.hexdigest() if full else '', sample.hexdigest()
+    return before, digest
+
+
+def fingerprint(path, full=True):
+    """计算文件标识、完整 SHA-256 与三段 64KiB 抽样哈希。
+
+    当 full=True 时单趟顺序读取文件并在内存中同步截取首/中/尾三段 64KiB 窗口，
+    消除二次随机 seek，且抽样哈希与既有数据库 100% 字节等价。
+    """
+    before = identity(path)
+    size = before[0]
+    offsets = sorted({0, max(0, size // 2 - 32768), max(0, size - 65536)})
+    sample = hashlib.sha256()
+    if not full:
+        with path.open('rb') as stream:
+            for offset in offsets:
+                stream.seek(offset)
+                sample.update(stream.read(65536))
+        if identity(path) != before:
+            raise OSError('文件在读取过程中变化：' + str(path))
+        return before, '', sample.hexdigest()
+
+    digest = hashlib.sha256()
+    windows = [(off, min(size, off + 65536), bytearray()) for off in offsets]
+    pos = 0
+    with path.open('rb') as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+            end = pos + len(chunk)
+            for w_start, w_end, buf in windows:
+                if end > w_start and pos < w_end:
+                    slice_start = max(0, w_start - pos)
+                    slice_end = min(len(chunk), w_end - pos)
+                    buf.extend(chunk[slice_start:slice_end])
+            pos = end
+    for _, _, buf in windows:
+        sample.update(buf)
+    if identity(path) != before:
+        raise OSError('文件在读取过程中变化：' + str(path))
+    return before, digest.hexdigest(), sample.hexdigest()
 
 
 @contextlib.contextmanager
@@ -253,17 +287,47 @@ class Importer:
                 self.visible(self.checked(report))
         self.db = sqlite3.connect(self.state / 'index.sqlite3')
         self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA synchronous=NORMAL')
+        self.db.execute('PRAGMA cache_size=-32000')
         self.db.executescript('''
           CREATE TABLE IF NOT EXISTS files(
             path TEXT PRIMARY KEY COLLATE NOCASE,size INTEGER,mtime INTEGER,inode TEXT,
-            sample TEXT,sha TEXT,names TEXT DEFAULT '[]');
+            sample TEXT,sha TEXT,names TEXT DEFAULT '[]',content_sig TEXT DEFAULT '');
           CREATE INDEX IF NOT EXISTS file_size ON files(size);
+          CREATE INDEX IF NOT EXISTS files_size_sample ON files(size, sample);
+          CREATE INDEX IF NOT EXISTS files_sha ON files(sha);
+          CREATE TABLE IF NOT EXISTS file_ps_names(
+            ps_name TEXT NOT NULL,
+            path TEXT NOT NULL COLLATE NOCASE,
+            PRIMARY KEY(ps_name, path)
+          );
+          CREATE INDEX IF NOT EXISTS file_ps_names_path ON file_ps_names(path);
           CREATE TABLE IF NOT EXISTS operations(
             id TEXT PRIMARY KEY,batch TEXT,source TEXT,target TEXT,action TEXT,sha TEXT,
             size INTEGER,record TEXT,state TEXT);
           CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
         ''')
+        cols = {row['name'] for row in self.db.execute('PRAGMA table_info(files)')}
+        if 'content_sig' not in cols:
+            self.db.execute("ALTER TABLE files ADD COLUMN content_sig TEXT DEFAULT ''")
+        self.db.execute('CREATE INDEX IF NOT EXISTS files_content_sig ON files(content_sig)')
+        # 一次性从既有 files.names 回填倒排表
+        if not self.db.execute("SELECT 1 FROM settings WHERE key='ps_names_indexed'").fetchone():
+            pairs = []
+            for row in self.db.execute("SELECT path, names FROM files WHERE names != '[]' AND names != ''"):
+                try:
+                    for name in json.loads(row['names']):
+                        if name:
+                            pairs.append((str(name).casefold(), row['path']))
+                except ValueError:
+                    continue
+            if pairs:
+                self.db.executemany('INSERT OR IGNORE INTO file_ps_names(ps_name, path) VALUES(?,?)', pairs)
+            self.db.execute("INSERT OR REPLACE INTO settings VALUES('ps_names_indexed','1')")
         self.db.commit()
+        custom_rules = config.get('custom_rules')
+        classification.load_custom_rules(custom_rules if custom_rules else (self.app / 'custom_rules.json'))
         metadata.ROOT = self.root
         health.ROOT = self.root
         self.stable = StableInbox(config['stable_seconds'])
@@ -340,19 +404,52 @@ class Importer:
                 found.append((rel, identity(p)))
         return found
 
-    def refresh(self):
+    def _sync_ps_names(self, path, ps_names):
+        self.db.execute('DELETE FROM file_ps_names WHERE path=?', (path,))
+        if ps_names:
+            self.db.executemany(
+                'INSERT OR IGNORE INTO file_ps_names(ps_name, path) VALUES(?,?)',
+                [(n.casefold(), path) for n in ps_names if n],
+            )
+
+    def refresh(self, force=True):
+        interval = float(self.config.get('refresh_interval_seconds', 300))
+        if not force and self.last_library_refresh and interval > 0:
+            if time.monotonic() - self.last_library_refresh < interval:
+                return False
         self.status('正在更新字体库索引')
-        files = [(p,s) for p,s in self.walk(self.library) if Path(p).suffix.lower() in EXTENSIONS]
-        old = {r['path'].casefold():dict(r) for r in self.db.execute('SELECT * FROM files')}
-        fresh = []
+        files = [(p, s) for p, s in self.walk(self.library) if Path(p).suffix.lower() in EXTENSIONS]
+        old = {r['path'].casefold(): dict(r) for r in self.db.execute('SELECT * FROM files')}
+        current_keys = set()
+        to_upsert = []
+        changed_paths = []
         for path, stat in files:
-            previous = old.get(path.casefold(), {})
-            same = (previous.get('size'), previous.get('mtime'), previous.get('inode')) == (stat[0], stat[1], str(stat[2]))
-            fresh.append((path,stat[0],stat[1],str(stat[2]),previous.get('sample','') if same else '',
-                          previous.get('sha','') if same else '',previous.get('names','[]') if same else '[]'))
+            key = path.casefold()
+            current_keys.add(key)
+            previous = old.get(key)
+            if previous is None:
+                to_upsert.append((path, stat[0], stat[1], str(stat[2]), '', '', '[]', ''))
+            else:
+                same = (previous['size'], previous['mtime'], previous['inode']) == (stat[0], stat[1], str(stat[2]))
+                if not same or previous['path'] != path:
+                    to_upsert.append((
+                        path, stat[0], stat[1], str(stat[2]),
+                        previous['sample'] if same else '',
+                        previous['sha'] if same else '',
+                        previous['names'] if same else '[]',
+                        previous.get('content_sig', '') if same else '',
+                    ))
+                    if not same:
+                        changed_paths.append(previous['path'])
+        removed_paths = [row['path'] for key, row in old.items() if key not in current_keys]
         with self.db:
-            self.db.execute('DELETE FROM files')
-            self.db.executemany('INSERT INTO files VALUES(?,?,?,?,?,?,?)', fresh)
+            if removed_paths:
+                self.db.executemany('DELETE FROM files WHERE path=?', [(p,) for p in removed_paths])
+                self.db.executemany('DELETE FROM file_ps_names WHERE path=?', [(p,) for p in removed_paths])
+            if changed_paths:
+                self.db.executemany('DELETE FROM file_ps_names WHERE path=?', [(p,) for p in changed_paths])
+            if to_upsert:
+                self.db.executemany('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)', to_upsert)
         if not self.db.execute("SELECT 1 FROM settings WHERE key='initial_names'").fetchone():
             audit = self.root / '_字体整理记录/字体健康检查_20261021/结构扫描.jsonl'
             plan = self.root / '_字体整理记录/去重与西文精简_20261021/执行计划.jsonl'
@@ -364,8 +461,10 @@ class Importer:
                     if item and (item['size'],item['mtime'],item['inode']) == signatures.get(r['source'].casefold()):
                         names = sorted({n.casefold() for f in r['faces'] for n in f.get('names',{}).get('6',[])})
                         self.db.execute('UPDATE files SET names=? WHERE path=?',(json.dumps(names,ensure_ascii=False),item['path']))
+                        self._sync_ps_names(item['path'], names)
                 self.db.execute("INSERT OR REPLACE INTO settings VALUES('initial_names','1')")
         self.last_library_refresh = time.monotonic()
+        return True
 
     def snapshot(self):
         result = {}
@@ -381,73 +480,94 @@ class Importer:
         return result, failures
 
     def duplicate(self, size, sha, sample):
-        for candidate in list(self.db.execute('SELECT * FROM files WHERE size=?', (size,))):
+        # 优先比对 sample 命中的候选，其次未缓存 sample 的候选，最后其余候选
+        candidates = list(
+            self.db.execute(
+                """SELECT * FROM files WHERE size=?
+                ORDER BY CASE WHEN sample=? THEN 0 WHEN sample='' THEN 1 ELSE 2 END""",
+                (size, sample),
+            )
+        )
+        if not candidates:
+            return None
+        for candidate in candidates:
             path = self.root / candidate['path']
             try:
+                current = identity(path)
+                if current[0] != size:
+                    continue
+                cached = (candidate['size'], candidate['mtime'], candidate['inode']) == (
+                    current[0], current[1], str(current[2])
+                )
+                # 已缓存 sample 且与当前文件不同、文件元信息未变：免 read_lease 与磁盘读取直接跳过
+                if cached and candidate['sample'] and candidate['sample'] != sample:
+                    continue
                 self.checked(path)
                 with read_lease(path) as lease:
                     current = identity(path)
-                    cached = (candidate['size'],candidate['mtime'],candidate['inode']) == (current[0],current[1],str(current[2]))
+                    cached = (candidate['size'], candidate['mtime'], candidate['inode']) == (
+                        current[0], current[1], str(current[2])
+                    )
                     if current[0] != size:
                         continue
                     sample_value = candidate['sample'] if cached else ''
                     if not sample_value:
-                        _,_,sample_value = fingerprint(path, full=False)
+                        _, _, sample_value = fingerprint(path, full=False)
                         with self.db:
-                            self.db.execute('UPDATE files SET size=?,mtime=?,inode=?,sample=?,sha=? WHERE path=?',
-                                (current[0],current[1],str(current[2]),sample_value,'',candidate['path']))
+                            self.db.execute(
+                                'UPDATE files SET size=?,mtime=?,inode=?,sample=?,sha=? WHERE path=?',
+                                (current[0], current[1], str(current[2]), sample_value, '', candidate['path']),
+                            )
                     if sample_value != sample:
                         continue
-                    # Re-read the full retained file even if its previous hash is
-                    # cached. A stale hash must never justify removing an input.
-                    _, retained_sha, _ = fingerprint(path)
+                    # 判定重复前仍对命中的单个库内文件做实时完整 SHA-256 复核，防止陈旧缓存误移新文件
+                    _, retained_sha = file_sha256(path)
                     lease.verify()
                     with self.db:
-                        self.db.execute('UPDATE files SET sha=? WHERE path=?',(retained_sha,candidate['path']))
+                        self.db.execute('UPDATE files SET sha=? WHERE path=?', (retained_sha, candidate['path']))
                     if retained_sha == sha:
                         return candidate['path']
             except FileNotFoundError:
                 with self.db:
-                    self.db.execute('DELETE FROM files WHERE path=?',(candidate['path'],))
+                    self.db.execute('DELETE FROM files WHERE path=?', (candidate['path'],))
+                    self.db.execute('DELETE FROM file_ps_names WHERE path=?', (candidate['path'],))
             # Other I/O errors fail this input safely; do not silently miss an
             # unreadable possible duplicate or write into an unavailable share.
         return None
 
     def classify(self, path, info):
-        # Never interpret an arbitrary dropped folder name as a manufacturer.
-        row = {**info,'source':path.name}
+        # 绝不把随意拖入待入库的临时文件夹名当成厂商
+        row = {**info, 'source': path.name}
+        # 若调用方未提供 script_stats（如独立调用 metadata.inventory），兜底补算一次 cmap 探针
+        if row.get('faces') and not any(f.get('script_stats') for f in row['faces']):
+            faces_with_stats = []
+            for index, face in enumerate(row['faces']):
+                enriched = dict(face)
+                try:
+                    with TTFont(path, fontNumber=index if len(row['faces']) > 1 else -1, lazy=True) as font:
+                        cmap = set(font.getBestCmap() or {})
+                        has_color = any(t in font for t in ('CBDT', 'EBDT', 'sbix', 'SVG ', 'COLR'))
+                        enriched['script_stats'] = script_probes.analyze_codepoints(cmap, has_color_table=has_color)
+                except Exception:
+                    pass
+                faces_with_stats.append(enriched)
+            row['faces'] = faces_with_stats
+
         reference = classification.refmatch(path.name)
-        vendor,basis = classification.vendor(row,reference)
+        vendor, basis = classification.vendor(row, reference)
         if reference and reference[0] == '慎用':
             vendor = '改版字体（参考包标注慎用）'
-        language,lbasis = classification.language(row,reference,vendor)
+        language, lbasis, warnings = classification.language_detail(row, reference, vendor)
         family = classification.family(row)
-        # Correct misleading OS/2 flags for fonts labelled Western/unknown.
-        if language in {'西文','语言待确认','其他文字','中文或日文（待确认）','中文（待分简繁）','希伯来文与阿拉伯文'}:
-            scripts = collections.Counter()
-            for index in range(len(info['faces'])):
-                with TTFont(path,fontNumber=index,lazy=True) as font:
-                    for cp in set(font.getBestCmap() or {}):
-                        if 0x3400<=cp<=0x9fff or 0x20000<=cp<=0x323af:scripts['CJK']+=1
-                        elif 0x3040<=cp<=0x30ff:scripts['KANA']+=1
-                        elif 0xac00<=cp<=0xd7af:scripts['KOREAN']+=1
-                        elif 0x0e00<=cp<=0x0e7f:scripts['THAI']+=1
-                        elif 0x0590<=cp<=0x05ff:scripts['HEBREW']+=1
-                        elif 0x0600<=cp<=0x06ff:scripts['ARABIC']+=1
-                        elif 0x0900<=cp<=0x097f:scripts['DEVANAGARI']+=1
-                        elif 65<=cp<=90 or 97<=cp<=122:scripts['LATIN']+=1
-            if scripts['CJK']>50:
-                language = 'CJK 多语言' if scripts['CJK']>15000 and scripts['KANA']>50 else '日文' if scripts['KANA']>50 else '中文（待分简繁）'
-            elif scripts['KOREAN']>50:language='韩文'
-            elif scripts['KANA']>20:language='日文假名'
-            else:
-                for script,label in [('THAI','泰文'),('ARABIC','阿拉伯文'),('HEBREW','希伯来文'),('DEVANAGARI','天城文')]:
-                    if scripts[script]>20:
-                        language=label;break
-                else:
-                    if scripts['LATIN']>=26:language='西文'
-            lbasis += '；实际字符映射校正'
-        return {'vendor':vendor,'language':language,'family':family,'basis':basis+'；'+lbasis}
+        result = {
+            'vendor': vendor,
+            'language': language,
+            'family': family,
+            'basis': basis + '；' + lbasis,
+        }
+        if warnings:
+            result['classification_warnings'] = warnings
+        return result
 
     def unique(self, path, sha):
         path = self.checked(path)
@@ -480,14 +600,22 @@ class Importer:
 
     def finish(self, record, destination):
         self.visible(destination)
-        if record['action']=='入库':
+        if record['action'] == '入库':
             stat = identity(destination)
             with self.db:
-                self.db.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?)',
-                    (record['target'],stat[0],stat[1],str(stat[2]),record['sample'],record['sha256'],json.dumps(record['ps_names'],ensure_ascii=False)))
+                self.db.execute(
+                    'INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)',
+                    (
+                        record['target'], stat[0], stat[1], str(stat[2]),
+                        record['sample'], record['sha256'],
+                        json.dumps(record['ps_names'], ensure_ascii=False),
+                        record.get('content_sig', ''),
+                    ),
+                )
+                self._sync_ps_names(record['target'], record['ps_names'])
         with self.db:
-            self.db.execute("UPDATE operations SET state='done' WHERE id=?",(record['id'],))
-        self.journal({**record,'event':'completed','completed_at':timestamp()})
+            self.db.execute("UPDATE operations SET state='done' WHERE id=?", (record['id'],))
+        self.journal({**record, 'event': 'completed', 'completed_at': timestamp()})
 
     def recover(self):
         for operation in list(self.db.execute("SELECT * FROM operations WHERE state='pending'")):
@@ -512,61 +640,102 @@ class Importer:
         if identity(source) != tuple(expected):
             raise OSError('文件仍在变化，稍后重试：'+relative)
         with read_lease(source) as lease:
-            stat,sha,sample = fingerprint(source)
-            if stat != tuple(expected):
-                raise OSError('复制尚未稳定：'+relative)
-            lease.verify()
-            record = {'id':uuid.uuid4().hex,'batch':batch,'time':timestamp(),'source':relative,
-                      'size':stat[0],'sha256':sha,'sample':sample,'ps_names':[],'warnings':[]}
             suffix = source.suffix.lower()
+            if suffix not in EXTENSIONS:
+                stat, sha = file_sha256(source)
+                sample = ''
+            else:
+                stat, sha, sample = fingerprint(source)
+            if stat != tuple(expected):
+                raise OSError('复制尚未稳定：' + relative)
+            lease.verify()
+            record = {
+                'id': uuid.uuid4().hex, 'batch': batch, 'time': timestamp(), 'source': relative,
+                'size': stat[0], 'sha256': sha, 'sample': sample, 'ps_names': [], 'warnings': [],
+            }
             relative_input = source.relative_to(self.inbox)
             if suffix not in EXTENSIONS:
-                record.update(action='附件',reason='非字体文件随批次保留')
-                target = self.root/self.config['attachments']/batch/relative_input
+                record.update(action='附件', reason='非字体文件随批次保留')
+                target = self.root / self.config['attachments'] / batch / relative_input
             else:
-                retained = self.duplicate(stat[0],sha,sample)
+                retained = self.duplicate(stat[0], sha, sample)
                 if retained:
-                    record.update(action='重复备份',retained=retained,reason='大小及完整 SHA-256 与库内文件一致')
-                    target = self.root/self.config['duplicates']/batch/relative_input
+                    record.update(action='重复备份', retained=retained, reason='大小及完整 SHA-256 与库内文件一致')
+                    target = self.root / self.config['duplicates'] / batch / relative_input
                 else:
-                    info = metadata.inventory(source)
-                    issues = [info['error']] if info.get('error') else []
+                    issues = []
+                    scan = None
                     if suffix not in SUPPORTED:
                         issues.append('该格式暂不自动入库，请人工检查或转换')
-                    scan = None
-                    if not issues:
-                        scan = health.inspect({'source':relative,'original_source':source.name,'size':stat[0],'mtime_ns':stat[1]})
-                        if scan.get('error'):issues.append(scan['error'])
+                    else:
+                        # 单次 TTFont 解析同时提取元数据、结构检查、cmap 探针与 L2 结构指纹
+                        scan = health.inspect({
+                            'source': relative,
+                            'original_source': source.name,
+                            'size': stat[0],
+                            'mtime_ns': stat[1],
+                        })
+                        if scan.get('error'):
+                            issues.append(scan['error'])
                         for face in scan['faces']:
                             issues.extend(face['errors'])
                             record['warnings'].extend(face['compatibility'])
-                            record['ps_names'].extend(n.casefold() for n in face.get('names',{}).get('6',[]))
-                            try:
-                                font = ImageFont.truetype(str(source),32,index=face['index'])
-                                font.getmask('ABCxyz0123 中文字体测试漢字繁體 日本語あいうカキク')
-                            except Exception as exc:
-                                issues.append('试绘失败：'+str(exc))
+                            record['ps_names'].extend(n.casefold() for n in face.get('names', {}).get('6', []))
+                            if not face['errors']:
+                                try:
+                                    font = ImageFont.truetype(str(source), 32, index=face['index'])
+                                    font.getmask('ABCxyz0123 中文字体测试漢字繁體 日本語あいうカキク')
+                                except Exception as exc:
+                                    issues.append('试绘失败：' + str(exc))
                             if any('no Unicode cmap' in text for text in face['compatibility']):
                                 issues.append('缺少 Unicode 字符映射，需要人工确认用途')
                     record['ps_names'] = sorted(set(record['ps_names']))
                     if issues:
-                        record.update(action='待检查',reason='；'.join(dict.fromkeys(issues)))
-                        target = self.root/self.config['review']/batch/relative_input
+                        record.update(action='待检查', reason='；'.join(dict.fromkeys(issues)))
+                        target = self.root / self.config['review'] / batch / relative_input
                     else:
-                        classification_result = self.classify(source,info)
+                        classification_result = self.classify(source, scan)
+                        if classification_result.get('classification_warnings'):
+                            record['warnings'].extend(classification_result.pop('classification_warnings'))
                         record.update(classification_result)
-                        matches=[]
-                        ps=set(record['ps_names'])
+                        content_sig = scan.get('content_sig', '')
+                        if content_sig:
+                            record['content_sig'] = content_sig
+                        # 通过倒排表 O(log N) 检测同名不同内容版本
+                        ps = record['ps_names']
+                        matches = []
                         if ps:
-                            for item in self.db.execute("SELECT path,names FROM files WHERE names!='[]'"):
-                                if ps.intersection(json.loads(item['names'])):
-                                    matches.append(item['path'])
-                                    if len(matches)>=10:break
+                            placeholders = ','.join('?' for _ in ps)
+                            matches = [
+                                item['path']
+                                for item in self.db.execute(
+                                    f'SELECT DISTINCT path FROM file_ps_names WHERE ps_name IN ({placeholders}) LIMIT 10',
+                                    tuple(ps),
+                                )
+                            ]
                         if matches:
                             record['warnings'].append('存在相同内部名称的其他版本；内容不同，均保留')
-                            record['same_name_versions']=matches
-                        record.update(action='入库',reason='新内容；关键结构检查和样本试绘通过')
-                        target = self.library/classification.safe(record['vendor'])/classification.safe(record['language'])/classification.safe(record['family'])/source.name
+                            record['same_name_versions'] = matches
+                        # L2 核心表结构指纹检测（仅提示，不自动移走）
+                        if content_sig:
+                            similar = [
+                                item['path']
+                                for item in self.db.execute(
+                                    'SELECT path FROM files WHERE content_sig=? LIMIT 10',
+                                    (content_sig,),
+                                )
+                            ]
+                            if similar:
+                                record['warnings'].append('存在字形与映射表结构一致的其他封装/版本；已保留')
+                                record['similar_versions'] = similar
+                        record.update(action='入库', reason='新内容；关键结构检查和样本试绘通过')
+                        target = (
+                            self.library
+                            / classification.safe(record['vendor'])
+                            / classification.safe(record['language'])
+                            / classification.safe(record['family'])
+                            / source.name
+                        )
             target = self.unique(target,sha)
             self.ensure_directory(target.parent)
             self.checked(target)
@@ -663,8 +832,8 @@ class Importer:
         os.replace(temp,target)
 
     def batch(self, ready):
-        batch=dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime('%Y%m%d_%H%M%S')+'_'+uuid.uuid4().hex[:6]
-        self.refresh()
+        batch = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:6]
+        self.refresh(force=False)
         errors=[]
         try:
             for key,files in ready:
@@ -693,6 +862,81 @@ class Importer:
         logging.info('Batch published batch=%s counts=%s',batch,json.dumps(self.last_batch['counts'],ensure_ascii=False))
         self.status('等待投递' if not errors else '部分文件等待重试',deferred=errors)
         return batch
+
+    def audit_classification(self, limit=0):
+        """只读扫描存量完整包，输出新旧分类差异审计报告（不移动任何文件）。"""
+        files = [(p, s) for p, s in self.walk(self.library) if Path(p).suffix.lower() in SUPPORTED]
+        if limit > 0:
+            files = files[:limit]
+        diffs = []
+        errors = []
+        summary = collections.Counter()
+        for rel, stat in files:
+            path = self.root / rel
+            parts = Path(rel).parts
+            cur_vendor = parts[1] if len(parts) > 2 else '未分类'
+            cur_language = parts[2] if len(parts) > 3 else '待确认'
+            cur_family = parts[3] if len(parts) > 4 else path.stem
+            scan = health.inspect({
+                'source': rel, 'original_source': path.name,
+                'size': stat[0], 'mtime_ns': stat[1],
+            })
+            if scan.get('error') or not scan.get('faces'):
+                errors.append({'path': rel, 'error': scan.get('error') or 'no faces'})
+                continue
+            proposed = self.classify(path, scan)
+            new_vendor = classification.safe(proposed['vendor'])
+            new_language = classification.safe(proposed['language'])
+            new_family = classification.safe(proposed['family'])
+            changed = []
+            if cur_vendor != new_vendor:
+                changed.append('vendor')
+                summary['vendor_changed'] += 1
+            if cur_language != new_language:
+                changed.append('language')
+                summary['language_changed'] += 1
+            if cur_family != new_family:
+                changed.append('family')
+                summary['family_changed'] += 1
+            if changed:
+                diffs.append({
+                    'path': rel,
+                    'changed': changed,
+                    'current': {'vendor': cur_vendor, 'language': cur_language, 'family': cur_family},
+                    'proposed': {'vendor': new_vendor, 'language': new_language, 'family': new_family},
+                    'basis': proposed['basis'],
+                    'warnings': proposed.get('classification_warnings', []),
+                })
+        report = {
+            'generated_at': timestamp(),
+            'scanned': len(files),
+            'diff_count': len(diffs),
+            'error_count': len(errors),
+            'summary': dict(summary),
+            'diffs': diffs,
+            'errors': errors,
+        }
+        json_path = self.app / '分类审计报告.json'
+        md_path = self.app / '分类审计报告.md'
+        atomic_json(json_path, report, self.config.get('smb_attributes', False))
+        lines = [
+            '# 存量字体分类只读审计报告', '',
+            f'生成时间：{report["generated_at"]}',
+            f'扫描字体：{report["scanned"]} · 存在差异：{report["diff_count"]} · 解析失败：{report["error_count"]}', '',
+            '统计：' + json.dumps(report['summary'], ensure_ascii=False), '',
+            '| 当前路径 | 变更项 | 当前分类 | 建议分类 | 依据 |',
+            '| --- | --- | --- | --- | --- |',
+        ]
+        for item in diffs[:500]:
+            cur = f"{item['current']['vendor']} / {item['current']['language']} / {item['current']['family']}"
+            prop = f"{item['proposed']['vendor']} / {item['proposed']['language']} / {item['proposed']['family']}"
+            lines.append(
+                f"| {item['path'].replace('|', '\\|')} | {','.join(item['changed'])} "
+                f"| {cur.replace('|', '\\|')} | {prop.replace('|', '\\|')} | {item['basis'].replace('|', '\\|')} |"
+            )
+        md_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        self.visible(md_path)
+        return report
 
     def run(self, once=False):
         if self.stop_file.exists():self.stop_file.unlink()
@@ -725,9 +969,10 @@ class Importer:
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('command',choices=['watch','once','index','status','stop'])
+    parser.add_argument('command',choices=['watch','once','index','status','stop','audit-classification'])
     parser.add_argument('--config',type=Path,default=APP/'config.json')
     parser.add_argument('--state',type=Path)
+    parser.add_argument('--limit',type=int,default=0)
     args=parser.parse_args()
     config=json.loads(args.config.read_text('utf-8-sig'))
     configured_state=os.environ.get('FONT_INGEST_STATE')
@@ -753,7 +998,10 @@ def main():
     try:
         if args.command=='index':
             with single_writer(worker.app/'worker.lock'):
-                worker.recover();worker.refresh();worker.status('索引就绪')
+                worker.recover();worker.refresh(force=True);worker.status('索引就绪')
+        elif args.command=='audit-classification':
+            report=worker.audit_classification(limit=args.limit)
+            print(json.dumps({k:report[k] for k in ('generated_at','scanned','diff_count','error_count','summary')},ensure_ascii=False,indent=2))
         else:worker.run(once=args.command=='once')
     finally:worker.close()
 

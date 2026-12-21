@@ -1,6 +1,7 @@
 """Local OCR and font matching. Images never leave the fonts-manager process."""
 
 import csv
+import gc
 import io
 import logging
 import multiprocessing
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
 
 from .library import Library
+from .text_norm import compute_coverage, coverage_may_support, query_coverage_signature
 
 logger = logging.getLogger(__name__)
 IMAGE_FILE_LIMIT = 12 * 1024 * 1024
@@ -27,8 +29,8 @@ RESULT_LIMIT = 12
 REFINE_LIMIT = 96
 COARSE_SIZE = 64
 COARSE_WORKERS = 2
-COARSE_CHUNK_SIZE = 32
-WORKER_TASK_LIMIT = 2
+COARSE_CHUNK_SIZE = 64
+WORKER_TASK_LIMIT = 8
 JOB_TTL = 30 * 60
 JOB_TIMEOUT = 15 * 60
 OCR_LANGUAGES = {
@@ -255,22 +257,39 @@ def _normalized(mask, height):
 
 def _normalized_similarity(source, candidate, refine=False):
     candidate = _normalized(candidate, source.height)
-    width = max(source.width, candidate.width) + 16
-    height = max(source.height, candidate.height) + 16
-    left = Image.new("L", (width, height))
-    left.paste(source, ((width - source.width) // 2, (height - source.height) // 2))
     source_area = source.histogram()[255]
     candidate_area = candidate.histogram()[255]
     if not source_area or not candidate_area:
         return 0.0
-    offsets = range(-4, 5, 2) if refine else (0,)
+    denom = source_area + candidate_area
+    # 宽高比差异过大时直接中心对齐，跳过 25 次精细平移搜索
+    width_ratio = max(source.width, candidate.width) / max(1, min(source.width, candidate.width))
+    offsets = range(-4, 5, 2) if (refine and width_ratio <= 2.2) else (0,)
+    sw, sh = source.size
+    cw, ch = candidate.size
+    base_ox = (sw - cw) // 2
+    base_oy = (sh - ch) // 2
     best = 0.0
     for dx in offsets:
+        ox = base_ox + dx
+        sx0 = max(0, ox)
+        sx1 = min(sw, ox + cw)
+        if sx1 <= sx0:
+            continue
+        cx0 = sx0 - ox
+        cx1 = cx0 + (sx1 - sx0)
         for dy in offsets:
-            right = Image.new("L", (width, height))
-            right.paste(candidate, ((width - candidate.width) // 2 + dx, (height - candidate.height) // 2 + dy))
-            intersection = ImageChops.darker(left, right).histogram()[255]
-            best = max(best, 2 * intersection / (source_area + candidate_area))
+            oy = base_oy + dy
+            sy0 = max(0, oy)
+            sy1 = min(sh, oy + ch)
+            if sy1 <= sy0:
+                continue
+            cy0 = sy0 - oy
+            cy1 = cy0 + (sy1 - sy0)
+            left_crop = source.crop((sx0, sy0, sx1, sy1))
+            right_crop = candidate.crop((cx0, cy0, cx1, cy1))
+            intersection = ImageChops.darker(left_crop, right_crop).histogram()[255]
+            best = max(best, 2 * intersection / denom)
     return best
 
 
@@ -286,14 +305,18 @@ def _face_count(path):
     return 1
 
 
-def _face_mask(path, face, text, required, size):
+def _face_mask(path, face, text, required, size, collect_coverage=False):
+    coverage = None
     with Library.open_font(path, face)[0] as font:
         cmap = font.getBestCmap() or {}
-        if any(ord(character) not in cmap for character in required):
-            return None, None
         names = font["name"]
         style = names.getDebugName(17) or names.getDebugName(2) or ""
         family = names.getDebugName(16) or names.getDebugName(1) or ""
+        if collect_coverage:
+            script_mask, bloom, char_count = compute_coverage(cmap)
+            coverage = (family, style, char_count, script_mask, bloom)
+        if any(ord(character) not in cmap for character in required):
+            return (None, None, coverage) if collect_coverage else (None, None)
         raw = None
         if path.suffix.lower() in {".woff", ".woff2"}:
             font.flavor = None
@@ -305,21 +328,56 @@ def _face_mask(path, face, text, required, size):
             display = None
     if display is None:
         display = ImageFont.truetype(str(path), size=size, index=face)
-    return _tight_text_mask(display, text, size), {"family": family, "style": style}
+    mask = _tight_text_mask(display, text, size)
+    meta = {"family": family, "style": style}
+    return (mask, meta, coverage) if collect_coverage else (mask, meta)
 
 
 def _coarse_chunk(batch, text, required, source):
-    result = {"processed": 0, "matched": 0, "skipped_missing": 0, "skipped_errors": 0, "coarse": []}
-    for order, candidate, path in batch:
+    result = {
+        "processed": 0,
+        "matched": 0,
+        "skipped_missing": 0,
+        "skipped_errors": 0,
+        "coarse": [],
+        "coverage_updates": [],
+    }
+    for order, candidate, path, face_indices, file_stat in batch:
         try:
-            try:
-                face_count = _face_count(path)
-            except Exception:  # noqa: BLE001 - a bad file must not stop its batch
-                result["skipped_errors"] += 1
-                continue
-            for face in range(face_count):
+            if face_indices is None:
                 try:
-                    mask, names = _face_mask(path, face, text, required, COARSE_SIZE)
+                    face_count = _face_count(path)
+                except Exception:  # noqa: BLE001 - a bad file must not stop its batch
+                    result["skipped_errors"] += 1
+                    continue
+                faces = range(face_count)
+                collect_coverage = file_stat is not None
+            else:
+                face_count = len(face_indices)
+                faces = face_indices
+                collect_coverage = False
+            for face in faces:
+                try:
+                    if collect_coverage:
+                        mask, names, cov = _face_mask(
+                            path, face, text, required, COARSE_SIZE, collect_coverage=True
+                        )
+                        if cov is not None:
+                            family_name, style_name, char_count, script_mask, bloom = cov
+                            result["coverage_updates"].append((
+                                candidate["id"],
+                                face,
+                                file_stat[0],
+                                file_stat[1],
+                                face_count,
+                                family_name,
+                                style_name,
+                                char_count,
+                                script_mask,
+                                bloom,
+                            ))
+                    else:
+                        mask, names = _face_mask(path, face, text, required, COARSE_SIZE)
                 except Exception as exc:  # noqa: BLE001 - skip broken third-party font data
                     logger.debug("Skipping unreadable font %s face %s: %s", candidate["path"], face, exc)
                     result["skipped_errors"] += 1
@@ -334,6 +392,7 @@ def _coarse_chunk(batch, text, required, source):
             result["processed"] += 1
     result["coarse"].sort(key=lambda item: (-item[0], item[1]))
     result["coarse"] = result["coarse"][:REFINE_LIMIT]
+    gc.collect()
     return result
 
 
@@ -453,19 +512,47 @@ class RecognitionManager:
     def _face_mask(self, path, face, text, required, size):
         return _face_mask(path, face, text, required, size)
 
-    def _batches(self, job, candidates):
+    def _batches(self, job, candidates, required, coverage_map):
+        req_mask, req_byte_masks = query_coverage_signature(required)
         batch = []
         for order, candidate in enumerate(candidates):
             self._checkpoint(job)
             try:
                 path = self.library.checked(candidate["path"])
+                stat = path.stat()
             except Exception:  # noqa: BLE001 - invalid indexed paths are isolated from the scan
                 with self.lock:
                     job.processed += 1
                     job.skipped_errors += 1
                     job.updated = time.time()
                 continue
-            batch.append((order, candidate, path))
+
+            file_stat = (stat.st_size, stat.st_mtime_ns)
+            cached_faces = coverage_map.get(candidate["id"])
+            if (
+                cached_faces
+                and cached_faces[0]["size"] == file_stat[0]
+                and cached_faces[0]["mtime_ns"] == file_stat[1]
+            ):
+                matching_faces = [
+                    item["face"]
+                    for item in cached_faces
+                    if coverage_may_support(item["script_mask"], item["bloom"], req_mask, req_byte_masks)
+                ]
+                skipped_faces = len(cached_faces) - len(matching_faces)
+                if not matching_faces:
+                    with self.lock:
+                        job.processed += 1
+                        job.skipped_missing += skipped_faces
+                        job.updated = time.time()
+                    continue
+                if skipped_faces:
+                    with self.lock:
+                        job.skipped_missing += skipped_faces
+                        job.updated = time.time()
+                batch.append((order, candidate, path, matching_faces, None))
+            else:
+                batch.append((order, candidate, path, None, file_stat))
             if len(batch) == COARSE_CHUNK_SIZE:
                 yield batch
                 batch = []
@@ -474,6 +561,7 @@ class RecognitionManager:
 
     def _coarse(self, job, candidates, required):
         source = _normalized(job.image, COARSE_SIZE)
+        coverage_map = self.library.get_coverage_map()
         context = multiprocessing.get_context("spawn")
         pool = ProcessPoolExecutor(
             max_workers=self.workers,
@@ -481,7 +569,7 @@ class RecognitionManager:
             max_tasks_per_child=WORKER_TASK_LIMIT,
         )
         pending = set()
-        batches = iter(self._batches(job, candidates))
+        batches = iter(self._batches(job, candidates, required, coverage_map))
         exhausted = False
         coarse = []
         try:
@@ -499,6 +587,9 @@ class RecognitionManager:
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     result = future.result()
+                    coverage_updates = result.pop("coverage_updates", [])
+                    if coverage_updates:
+                        self.library.upsert_coverage_batch(coverage_updates)
                     coarse.extend(result.pop("coarse"))
                     coarse.sort(key=lambda item: (-item[0], item[1]))
                     del coarse[REFINE_LIMIT:]

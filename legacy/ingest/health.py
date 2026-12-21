@@ -2,6 +2,7 @@
 import array
 import collections
 import concurrent.futures
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 import traceback
 
 from fontTools.ttLib import TTFont
+import script_probes
 
 ROOT = Path(r"X:\Fonts")
 RECORD = ROOT / "_字体整理记录"
@@ -61,6 +63,15 @@ def inspect(row):
                 tables = font.reader.tables
                 face["outline"] = "glyf" if "glyf" in tables else "CFF2" if "CFF2" in tables else "CFF " if "CFF " in tables else "other"
                 face["variable"] = "fvar" in tables
+                face["has_color_table"] = any(t in tables for t in ("CBDT", "EBDT", "sbix", "SVG ", "COLR"))
+                # 计算核心内容表结构指纹（忽略 DSIG/head.checkSumAdjustment 等封装元数据）
+                sig_parts = []
+                for tag in ("CFF ", "CFF2", "CBDT", "COLR", "CPAL", "EBDT", "SVG ", "cmap", "glyf", "hmtx", "loca", "maxp", "sbix"):
+                    if tag in tables:
+                        entry = tables[tag]
+                        sig_parts.append(f"{tag}:{entry.checkSum}:{entry.length}")
+                if sig_parts:
+                    face["content_sig"] = hashlib.sha256("|".join(sig_parts).encode("ascii")).hexdigest()[:24]
                 for tag, entry in tables.items():
                     if entry.offset < 0 or entry.offset + entry.length > stat.st_size:
                         face["errors"].append(f"directory: {tag} outside file ({entry.offset}+{entry.length}>{stat.st_size})")
@@ -83,17 +94,37 @@ def inspect(row):
                                 face["errors"].append(f"head: unitsPerEm out of range {table.unitsPerEm}")
                         elif tag == "maxp":
                             face["num_glyphs"] = table.numGlyphs
+                        elif tag == "OS/2":
+                            vendor = getattr(table, "achVendID", "")
+                            if isinstance(vendor, bytes):
+                                vendor = vendor.decode("ascii", errors="replace")
+                            face["vendor"] = str(vendor).replace("\x00", "").strip()
+                            face["weight"] = getattr(table, "usWeightClass", None)
+                            face["codepages"] = getattr(table, "ulCodePageRange1", 0)
+                            face["unicode_ranges"] = [getattr(table, f"ulUnicodeRange{i}", 0) for i in range(1, 5)]
                         elif tag == "name":
                             names = collections.defaultdict(list)
+                            localized = []
+                            lang_ids = set()
                             for rec in table.names:
-                                if rec.nameID in (1, 2, 4, 5, 6, 16, 17):
+                                if rec.nameID in (0, 1, 2, 4, 5, 6, 8, 9, 11, 12, 13, 14, 16, 17):
                                     try:
                                         value = rec.toUnicode().replace("\x00", "").strip()
-                                        if value and value not in names[str(rec.nameID)]:
+                                        if not value:
+                                            continue
+                                        if rec.nameID in (0, 8, 9, 11, 12, 13, 14):
+                                            value = value[:600]
+                                        if value not in names[str(rec.nameID)]:
                                             names[str(rec.nameID)].append(value)
+                                        if rec.nameID in (1, 16):
+                                            localized.append([rec.nameID, rec.platformID, rec.langID, value])
+                                        if rec.platformID == 3:
+                                            lang_ids.add(rec.langID)
                                     except Exception as exc:
                                         face["compatibility"].append(f"name decode: {exc}")
                             face["names"] = dict(names)
+                            face["localized_names"] = localized
+                            face["name_languages"] = sorted(lang_ids)
                     except Exception as exc:
                         face["errors"].append(f"{tag}: {type(exc).__name__}: {exc}")
                 # Use independent synthetic glyph names so malformed post names do
@@ -123,8 +154,11 @@ def inspect(row):
                                     invalid_glyphs.add(str(name))
                         face["cmap_subtables"] = all_formats
                         face["unicode_count"] = len(unicode_points)
-                        face["ascii_letters"] = sum(cp in unicode_points for cp in range(65, 91)) + sum(cp in unicode_points for cp in range(97, 123))
-                        face["cjk_count"] = sum(0x3400 <= cp <= 0x9FFF or 0x20000 <= cp <= 0x323AF for cp in unicode_points)
+                        face["script_stats"] = script_probes.analyze_codepoints(
+                            unicode_points, has_color_table=face.get("has_color_table", False)
+                        )
+                        face["ascii_letters"] = face["script_stats"]["latin_letters"]
+                        face["cjk_count"] = face["script_stats"]["cjk_count"]
                         if not unicode_points:
                             face["compatibility"].append("no Unicode cmap (legacy/symbol font possible)")
                         if not nonempty:
@@ -173,6 +207,13 @@ def inspect(row):
                     font.close()
                 face["warnings"] = LOCAL.messages
                 result["faces"].append(face)
+        face_sigs = [f.get("content_sig", "") for f in result["faces"] if f.get("content_sig")]
+        if face_sigs and len(face_sigs) == len(result["faces"]):
+            result["content_sig"] = (
+                face_sigs[0]
+                if len(face_sigs) == 1
+                else hashlib.sha256("|".join(face_sigs).encode("ascii")).hexdigest()[:24]
+            )
         return result
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"

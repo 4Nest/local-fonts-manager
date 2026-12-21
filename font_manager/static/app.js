@@ -16,6 +16,7 @@ const samples = {
   ja: "ことばのかたち、心の風景。",
   subtitle: "每一段故事，都值得被看见。\nEvery story deserves to be seen.",
 };
+const PREFS_KEY = "lfm_prefs_v1";
 const state = {
   status: null,
   items: [],
@@ -27,12 +28,18 @@ const state = {
   tag: "",
   selected: new Map(),
   auto: true,
+  containsOnly: false,
   size: 36,
+  tracking: "0",
+  layout: "grid",
+  darkPreview: false,
   request: 0,
   detail: null,
   previewVersion: 0,
 };
 let searchAbort,
+  gridPreviewAbort = new AbortController(),
+  loadingTimer,
   pollTimer,
   inboxPollTimer,
   ingestLogTimer,
@@ -46,6 +53,109 @@ let observedInboxBatch = null,
 const previewCache = new Map();
 let previewQueue = [],
   previewActive = 0;
+
+function loadPrefs() {
+  try {
+    return JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+  } catch {
+    return {};
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        size: state.size,
+        tracking: state.tracking,
+        layout: state.layout,
+        darkPreview: state.darkPreview,
+        limit: state.limit,
+      }),
+    );
+  } catch {
+    /* ignore storage quota / private mode */
+  }
+}
+
+function applyPrefs() {
+  const prefs = loadPrefs();
+  if (Number.isFinite(prefs.size) && prefs.size >= 18 && prefs.size <= 80) {
+    state.size = prefs.size;
+  }
+  if (typeof prefs.tracking === "string") state.tracking = prefs.tracking;
+  if (prefs.layout === "list" || prefs.layout === "grid") state.layout = prefs.layout;
+  if (typeof prefs.darkPreview === "boolean") state.darkPreview = prefs.darkPreview;
+  if ([24, 48, 72].includes(prefs.limit)) state.limit = prefs.limit;
+
+  document.documentElement.style.setProperty("--sample-size", state.size + "px");
+  document.documentElement.style.setProperty("--sample-tracking", state.tracking);
+  $("#font-size").value = String(state.size);
+  $("#font-size-value").textContent = state.size + " px";
+  if ($("#sticky-size-label")) $("#sticky-size-label").textContent = state.size + " px";
+  if ($("#letter-spacing")) $("#letter-spacing").value = state.tracking;
+  if ($("#limit-filter")) $("#limit-filter").value = String(state.limit);
+
+  document.body.classList.toggle("preview-dark", state.darkPreview);
+  $("#dark-preview").classList.toggle("active", state.darkPreview);
+  $("#light-preview").classList.toggle("active", !state.darkPreview);
+
+  const isList = state.layout === "list";
+  $("#font-grid").classList.toggle("list", isList);
+  $("#list-view").classList.toggle("active", isList);
+  $("#grid-view").classList.toggle("active", !isList);
+}
+
+function restoreFromURL() {
+  const params = new URLSearchParams(location.search);
+  if (params.get("q")) $("#search").value = params.get("q");
+  if (params.get("vendor")) $("#vendor-filter").value = params.get("vendor");
+  if (params.get("language")) $("#language-filter").value = params.get("language");
+  if (params.get("format")) $("#format-filter").value = params.get("format");
+  if (params.get("sort") && $("#sort-filter")) $("#sort-filter").value = params.get("sort");
+  if (params.get("tag")) state.tag = params.get("tag");
+  if (params.get("view") === "favorites") state.view = "favorites";
+  if (params.get("collection") && /^\d+$/.test(params.get("collection"))) {
+    state.collection = Number(params.get("collection"));
+    state.view = "all";
+  }
+  if (params.get("contains") === "1") {
+    state.containsOnly = true;
+    $("#contains-filter")?.classList.add("active");
+    $("#contains-filter")?.setAttribute("aria-pressed", "true");
+  }
+  const page = Number(params.get("page"));
+  if (Number.isInteger(page) && page > 1) {
+    state.offset = (page - 1) * state.limit;
+  }
+}
+
+function syncURL() {
+  if (location.pathname === "/settings") return;
+  const params = new URLSearchParams();
+  const q = $("#search").value.trim();
+  const vendor = $("#vendor-filter").value;
+  const language = $("#language-filter").value;
+  const format = $("#format-filter").value;
+  const sort = $("#sort-filter")?.value || "";
+  if (q) params.set("q", q);
+  if (vendor) params.set("vendor", vendor);
+  if (language) params.set("language", language);
+  if (format) params.set("format", format);
+  if (sort) params.set("sort", sort);
+  if (state.tag) params.set("tag", state.tag);
+  if (state.view === "favorites") params.set("view", "favorites");
+  if (state.collection !== null) params.set("collection", String(state.collection));
+  if (state.containsOnly) params.set("contains", "1");
+  const page = Math.floor(state.offset / state.limit) + 1;
+  if (page > 1) params.set("page", String(page));
+  const query = params.toString();
+  const next = query ? `${location.pathname}?${query}` : location.pathname;
+  if (next !== location.pathname + location.search) {
+    history.replaceState(null, "", next);
+  }
+}
 const observer = new IntersectionObserver(
   (entries) => {
     for (const entry of entries)
@@ -220,10 +330,55 @@ function updateHeading() {
   $("#manage-collection").hidden = state.collection === null;
 }
 
+function renderActiveFilters() {
+  const container = $("#active-filters");
+  if (!container) return;
+  const chips = [];
+  const q = $("#search").value.trim();
+  const vendor = $("#vendor-filter").value;
+  const language = $("#language-filter").value;
+  const format = $("#format-filter").value;
+  if (q) chips.push({ key: "q", label: `搜索：${q}` });
+  if (vendor) chips.push({ key: "vendor", label: `厂商：${vendor}` });
+  if (language) chips.push({ key: "language", label: `语言：${language}` });
+  if (format) chips.push({ key: "format", label: `格式：${format}` });
+  if (state.tag) chips.push({ key: "tag", label: `标签：${state.tag}` });
+  if (state.containsOnly) chips.push({ key: "contains", label: "仅显示不缺字" });
+
+  container.hidden = chips.length === 0;
+  container.innerHTML = chips
+    .map(
+      (chip) =>
+        `<span class="filter-chip">${escapeHTML(chip.label)}<button type="button" data-remove-filter="${chip.key}" aria-label="移除${escapeHTML(chip.label)}">×</button></span>`,
+    )
+    .join("");
+}
+
+function showSkeletons() {
+  const count = Math.min(state.limit, 6);
+  $("#font-grid").innerHTML = Array.from(
+    { length: count },
+    () =>
+      '<div class="skeleton-card" aria-hidden="true"><div class="skeleton-line w-65"></div><div class="skeleton-line w-40"></div><div class="skeleton-line specimen-bar"></div><div class="skeleton-line w-40"></div></div>',
+  ).join("");
+}
+
 async function loadFonts() {
   searchAbort?.abort();
   searchAbort = new AbortController();
   const request = ++state.request;
+  syncURL();
+  renderActiveFilters();
+
+  clearTimeout(loadingTimer);
+  const grid = $("#font-grid");
+  loadingTimer = setTimeout(() => {
+    if (request !== state.request) return;
+    if ($("#loading-bar")) $("#loading-bar").hidden = false;
+    if (state.items.length === 0 && !grid.children.length) showSkeletons();
+    else grid.classList.add("is-loading");
+  }, 120);
+
   const params = new URLSearchParams({
     q: $("#search").value,
     vendor: $("#vendor-filter").value,
@@ -232,12 +387,27 @@ async function loadFonts() {
     limit: state.limit,
     offset: state.offset,
   });
+  const sort = $("#sort-filter")?.value || "";
+  if (sort) params.set("sort", sort);
+  if (state.containsOnly) {
+    const sampleText = $("#preview-text").value.trim();
+    if (sampleText) params.set("contains", sampleText);
+  }
   if (state.view === "favorites") params.set("favorite", "true");
   if (state.collection !== null) params.set("collection", state.collection);
   if (state.tag) params.set("tag", state.tag);
-  const result = await api("/api/fonts?" + params, {
-    signal: searchAbort.signal,
-  });
+  let result;
+  try {
+    result = await api("/api/fonts?" + params, {
+      signal: searchAbort.signal,
+    });
+  } finally {
+    if (request === state.request) {
+      clearTimeout(loadingTimer);
+      if ($("#loading-bar")) $("#loading-bar").hidden = true;
+      grid.classList.remove("is-loading");
+    }
+  }
   if (request !== state.request) return;
   if (state.offset && state.offset >= result.total) {
     state.offset = 0;
@@ -250,8 +420,13 @@ async function loadFonts() {
   $("#page-info").textContent = result.total
     ? `显示 ${state.offset + 1}–${Math.min(state.offset + state.limit, result.total)}，共 ${number(result.total)} 款`
     : "0 款字体";
-  $("#page-number").textContent =
-    `${Math.floor(state.offset / state.limit) + 1} / ${Math.max(1, Math.ceil(result.total / state.limit))}`;
+  const currentPage = Math.floor(state.offset / state.limit) + 1;
+  const totalPages = Math.max(1, Math.ceil(result.total / state.limit));
+  if ($("#page-input")) {
+    $("#page-input").value = String(currentPage);
+    $("#page-input").max = String(totalPages);
+  }
+  $("#page-number").textContent = `/ ${number(totalPages)}`;
   $("#prev-page").disabled = state.offset === 0;
   $("#next-page").disabled = state.offset + state.limit >= result.total;
   $("#empty-state").hidden = result.total > 0;
@@ -272,20 +447,22 @@ function sampleFor(row) {
 }
 
 function specimenHTML(row, text, extra = "", face = 0) {
-  return `<div class="specimen ${extra}" data-font-id="${row.id}" data-face="${face}" data-text="${escapeHTML(text)}"><span class="specimen-text"></span><span class="preview-loading">正在加载真实字形…</span></div>`;
+  return `<div class="specimen ${extra}" data-font-id="${row.id}" data-face="${face}" data-text="${escapeHTML(text)}"><span class="specimen-text"></span><span class="preview-loading" aria-label="正在加载真实字形"><span class="preview-skeleton" aria-hidden="true"></span></span></div>`;
 }
 function renderCards() {
   observer.disconnect();
-  previewQueue = previewQueue.filter((el) => el.isConnected);
+  gridPreviewAbort.abort();
+  gridPreviewAbort = new AbortController();
+  previewQueue = previewQueue.filter((el) => el.isConnected && !el.closest("#font-grid"));
   state.previewVersion++;
   $("#font-grid").innerHTML = state.items
     .map(
       (
         row,
       ) => `<article class="font-card ${state.selected.has(row.id) ? "selected" : ""}" data-id="${row.id}">
-    <div class="font-card-top"><div class="card-name"><h2 class="font-title" title="${escapeHTML(row.family)}">${escapeHTML(row.family)}</h2><p class="font-subtitle" title="${escapeHTML(row.vendor)}">${escapeHTML(row.vendor)}</p></div><div class="card-actions"><input type="checkbox" data-select="${row.id}" aria-label="选择 ${escapeHTML(row.family)}" ${state.selected.has(row.id) ? "checked" : ""}><button class="icon-button star-button ${row.favorite ? "on" : ""}" data-favorite="${row.id}" aria-label="${row.favorite ? "取消收藏" : "收藏"} ${escapeHTML(row.family)}" aria-pressed="${row.favorite}">${icon("star")}</button></div></div>
+    <div class="font-card-top"><div class="card-name"><div class="font-title-row"><h2 class="font-title" title="${escapeHTML(row.family)}">${escapeHTML(row.family)}</h2><button type="button" class="icon-button copy-name-btn" data-copy-name="${escapeHTML(row.family)}" title="复制字族名" aria-label="复制 ${escapeHTML(row.family)}">${icon("copy")}</button></div><p class="font-subtitle" title="${escapeHTML(row.vendor)}">${escapeHTML(row.vendor)}</p></div><div class="card-actions"><label class="select-hit" title="选择用于对比或批量整理"><input type="checkbox" data-select="${row.id}" aria-label="选择 ${escapeHTML(row.family)}" ${state.selected.has(row.id) ? "checked" : ""}></label><button class="icon-button star-button ${row.favorite ? "on" : ""}" data-favorite="${row.id}" aria-label="${row.favorite ? "取消收藏" : "收藏"} ${escapeHTML(row.family)}" aria-pressed="${row.favorite}">${icon("star")}</button></div></div>
     ${specimenHTML(row, sampleFor(row))}
-    <div class="font-card-footer"><div class="font-badges"><span class="badge language">${escapeHTML(row.language)}</span><span class="badge">${escapeHTML(row.format)}</span>${row.tags
+    <div class="font-card-footer"><div class="font-badges"><span class="badge language">${escapeHTML(row.language)}</span><span class="badge">${escapeHTML(row.format)}</span>${row.size ? `<span class="badge size-badge">${escapeHTML(bytes(row.size))}</span>` : ""}${row.tags
       .slice(0, 1)
       .map((t) => `<span class="badge">${escapeHTML(t)}</span>`)
       .join(
@@ -302,7 +479,7 @@ function renderCards() {
   syncSelection();
 }
 async function drainPreviews() {
-  while (previewActive < 3 && previewQueue.length) {
+  while (previewActive < 4 && previewQueue.length) {
     const el = previewQueue.shift();
     if (!el.isConnected) continue;
     previewActive++;
@@ -315,6 +492,8 @@ async function drainPreviews() {
 async function loadPreview(el) {
   const { fontId, text, face } = el.dataset;
   const key = `${fontId}:${face}:${text}`;
+  const isGrid = Boolean(el.closest("#font-grid"));
+  const signal = isGrid ? gridPreviewAbort.signal : undefined;
   try {
     let task = previewCache.get(key);
     if (!task) {
@@ -322,6 +501,7 @@ async function loadPreview(el) {
         const params = new URLSearchParams({ text, face });
         const response = await fetch(
           `/api/fonts/${fontId}/preview.woff2?${params}`,
+          signal ? { signal } : undefined,
         );
         if (!response.ok)
           throw new Error(
@@ -349,7 +529,7 @@ async function loadPreview(el) {
       })();
       previewCache.set(key, task);
       task.catch(() => previewCache.delete(key));
-      if (previewCache.size > 120) {
+      if (previewCache.size > 160) {
         const oldest = previewCache.keys().next().value;
         previewCache
           .get(oldest)
@@ -388,6 +568,7 @@ async function loadPreview(el) {
     }
     el.classList.add("loaded");
   } catch (error) {
+    if (error.name === "AbortError") return;
     if (el.isConnected) {
       el.classList.add("failed");
       el.querySelector(".preview-loading").textContent =
@@ -462,36 +643,48 @@ async function openDetails(id, face = 0) {
     if (request !== detailRequest) return;
     state.detail = detail;
     const missing = detail.missing_characters;
+    const displayFamily = detail.family_name || detail.family;
     $("#detail-content").innerHTML =
-      `<h2 class="detail-family">${escapeHTML(detail.family_name || detail.family)}</h2><p class="detail-filename">${escapeHTML(detail.filename)}</p>
-      ${detail.face_count > 1 ? `<label class="field-label">字体合集中的字面<select id="face-select" class="field">${Array.from({ length: Math.min(1000, detail.face_count) }, (_, i) => `<option value="${i}" ${i === face ? "selected" : ""}>字面 ${i + 1}</option>`).join("")}</select></label>` : ""}
+      `<div class="detail-heading-row"><div><h2 class="detail-family">${escapeHTML(displayFamily)}</h2><p class="detail-filename">${escapeHTML(detail.filename)}</p></div><button type="button" class="icon-button inline-copy" data-copy-text="${escapeHTML(displayFamily)}" title="复制字族名" aria-label="复制字族名">${icon("copy")}</button></div>
+      ${detail.face_count > 1 ? `<label class="field-label" style="margin-top:14px">字体合集中的字面<select id="face-select" class="field">${Array.from({ length: Math.min(1000, detail.face_count) }, (_, i) => `<option value="${i}" ${i === face ? "selected" : ""}>字面 ${i + 1}</option>`).join("")}</select></label>` : ""}
       ${specimenHTML(detail, sampleFor(detail), "detail-sample", face)}
       <div class="coverage-status ${missing.length ? "missing" : ""}">${missing.length ? `试字缺字：${escapeHTML(missing.join(" "))}（以 □ 标示）` : "当前试字字符均有收录"}</div>
       <div class="detail-actions"><button id="detail-favorite" class="button">${icon("star")}${detail.favorite ? "取消收藏" : "收藏字体"}</button><a class="button" href="/api/fonts/${id}/download">${icon("download")}下载原文件</a></div>
       <dl class="detail-meta">${[
-        ["厂商", detail.vendor],
-        ["语言", detail.language],
-        ["字面", detail.style],
-        ["字重", detail.weight],
-        ["格式", `${detail.format}${detail.variable ? " · 可变字体" : ""}`],
+        ["厂商", detail.vendor, false],
+        ["语言", detail.language, false],
+        ["字面", detail.style, false],
+        ["字重", detail.weight, false],
+        ["格式", `${detail.format}${detail.variable ? " · 可变字体" : ""}`, false],
         [
           "字符 / 字形",
           `${number(detail.character_count)} / ${number(detail.glyph_count)}`,
+          false,
         ],
-        ["文件大小", bytes(detail.size_bytes)],
-        ["版本", detail.version],
-        ["PostScript", detail.postscript],
-        ["设计师", detail.designer],
+        ["文件大小", bytes(detail.size_bytes), false],
+        ["版本", detail.version, false],
+        ["PostScript", detail.postscript, Boolean(detail.postscript)],
+        ["设计师", detail.designer, false],
       ]
-        .map(([k, v]) => `<dt>${k}</dt><dd>${escapeHTML(v || "—")}</dd>`)
+        .map(
+          ([k, v, copyable]) =>
+            `<dt>${k}</dt><dd><span>${escapeHTML(v || "—")}</span>${copyable ? `<button type="button" class="icon-button inline-copy" data-copy-text="${escapeHTML(v)}" title="复制 ${k}" aria-label="复制 ${k}">${icon("copy")}</button>` : ""}</dd>`,
+        )
         .join("")}</dl>
       ${detail.axes.length ? `<p class="small-note">可变轴：${detail.axes.map((a) => `${escapeHTML(a.tag)} ${a.min}–${a.max}（默认 ${a.default}）`).join("，")}</p>` : ""}
       <section class="detail-section"><h3>整理字体</h3><label class="field-label" for="detail-tags">标签 · 用逗号分隔</label><input class="field" id="detail-tags" placeholder="例如：字幕、标题、手写" value="${escapeHTML(detail.tags.join("，"))}"><label class="field-label" for="detail-note">备注</label><textarea class="field" id="detail-note" maxlength="4000" placeholder="记录适用场景、搭配或使用注意…">${escapeHTML(detail.note)}</textarea><button id="save-detail" class="button primary">保存整理</button>
-      <h3 style="margin-top:26px">所属选集</h3><div id="detail-collections">${detail.collections.map((c) => `<span class="collection-chip">${escapeHTML(c.name)}<button data-remove-member="${c.id}" aria-label="移出 ${escapeHTML(c.name)}">×</button></span>`).join("") || '<p class="small-note">尚未加入选集</p>'}</div><button id="detail-add-collection" class="button">${icon("plus")}加入选集</button></section>
-      <section class="detail-section"><h3>原文件位置</h3><div class="detail-path">${escapeHTML(detail.path)}</div><p>收藏、标签与选集保存在管理器中；下载和删除直接针对此文件。</p></section>
+      <h3 style="margin-top:24px">所属选集</h3><div id="detail-collections">${detail.collections.map((c) => `<span class="collection-chip">${escapeHTML(c.name)}<button data-remove-member="${c.id}" aria-label="移出 ${escapeHTML(c.name)}">×</button></span>`).join("") || '<p class="small-note">尚未加入选集</p>'}</div><button id="detail-add-collection" class="button">${icon("plus")}加入选集</button></section>
+      <section class="detail-section"><h3>原文件位置</h3><div class="detail-path-wrap"><div class="detail-path">${escapeHTML(detail.path)}</div><button type="button" class="icon-button inline-copy" data-copy-text="${escapeHTML(detail.path)}" title="复制路径" aria-label="复制文件路径">${icon("copy")}</button></div><p>收藏、标签与选集保存在管理器中；下载和删除直接针对此文件。</p></section>
       <section class="detail-section detail-danger"><h3>删除字体</h3><p>从 NAS 永久删除此字体文件，并移除对应的收藏、标签和选集关系。</p><button id="detail-delete" class="button danger-button">删除原文件</button></section>
       ${detail.copyright || detail.license ? `<section class="detail-section"><h3>版权与授权信息</h3><p>${escapeHTML(detail.copyright || "")}</p><p>${escapeHTML(detail.license || "字体未附内嵌授权说明，请查看原始授权文件。")}</p></section>` : ""}`;
     observePreviews($("#detail-content"));
+    $$("#detail-content [data-copy-text]").forEach(
+      (btn) =>
+        (btn.onclick = run(async () => {
+          await copyText(btn.dataset.copyText);
+          toast(`已复制：${btn.dataset.copyText}`);
+        })),
+    );
     $("#detail-delete").onclick = () => confirmDeleteFont(detail);
     $("#detail-favorite").onclick = run(async () => {
       await toggleFavorite(id);
@@ -610,14 +803,48 @@ async function compareFonts() {
   const rows = [...state.selected.values()];
   if (rows.length < 2 || rows.length > 6)
     throw new Error("请选择 2–6 款字体进行对比");
-  // Compare all faces with the same text so differences in coverage remain visible.
-  const text = $("#preview-text").value.trim() || samples.zh;
+  const initialText = $("#preview-text").value.trim() || samples.zh;
+  const renderRows = (text) =>
+    rows
+      .map(
+        (row) =>
+          `<div class="compare-row"><div class="compare-heading"><strong>${escapeHTML(row.family)}</strong><span>${escapeHTML(row.vendor)} · ${escapeHTML(row.language)} · ${escapeHTML(row.format)}</span></div>${specimenHTML(row, text)}</div>`,
+      )
+      .join("");
   showModal(
     `字形对比 · ${rows.length} 款`,
-    `<p class="small-note">使用同一段文字和字号。缺字显示为 □，不会用系统字体补字。</p>${rows.map((row) => `<div class="compare-row"><div class="compare-heading"><strong>${escapeHTML(row.family)}</strong><span>${escapeHTML(row.vendor)} / ${escapeHTML(row.language)}</span></div>${specimenHTML(row, text)}</div>`).join("")}`,
+    `<div class="compare-toolbar"><input id="compare-text" type="text" maxlength="200" value="${escapeHTML(initialText)}" placeholder="输入对比文本…" aria-label="对比文本"><label class="compare-size"><span>字号</span><input id="compare-size" type="range" min="18" max="80" value="${state.size}"><output id="compare-size-value">${state.size} px</output></label><button type="button" class="swatch light ${!state.darkPreview ? "active" : ""}" id="compare-light" aria-label="白底"></button><button type="button" class="swatch dark ${state.darkPreview ? "active" : ""}" id="compare-dark" aria-label="深底"></button></div><p class="small-note">使用同一段文字和字号实时对比；缺字显示为 □，不会用系统字体补字。</p><div id="compare-rows">${renderRows(initialText)}</div>`,
     true,
   );
-  observePreviews($("#modal-content"));
+  observePreviews($("#compare-rows"));
+  const rerenderCompare = debounce(async () => {
+    const text = $("#compare-text")?.value.trim() || samples.zh;
+    if (!$("#compare-rows")) return;
+    $("#compare-rows").innerHTML = renderRows(text);
+    observePreviews($("#compare-rows"));
+  }, 260);
+  $("#compare-text").addEventListener("input", rerenderCompare);
+  $("#compare-size").addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    $("#compare-size-value").textContent = val + " px";
+    $("#compare-rows").style.setProperty("--sample-size", val + "px");
+  });
+  $("#compare-light").onclick = () => {
+    setPreviewDark(false);
+    $("#compare-light")?.classList.add("active");
+    $("#compare-dark")?.classList.remove("active");
+  };
+  $("#compare-dark").onclick = () => {
+    setPreviewDark(true);
+    $("#compare-dark")?.classList.add("active");
+    $("#compare-light")?.classList.remove("active");
+  };
+}
+function ingestBadgeClass(item) {
+  if (item.event === "deferred" || item.action === "等待重试") return "status-danger";
+  if (item.action === "入库") return "status-success";
+  if (item.action === "待检查") return "status-warning";
+  return "status-muted";
 }
 async function showInbox() {
   showModal("入库记录", '<div class="loading-state">正在读取 NAS 状态与最近记录…</div>', true);
@@ -634,7 +861,7 @@ async function showInbox() {
         const target = item.target || "尚未移动";
         const name = target.split("/").pop() || source.split("/").pop();
         const when = item.completed_at || item.time;
-        return `<article class="ingest-record"><div class="ingest-record-heading"><strong>${escapeHTML(name)}</strong><span class="badge ${item.event === "deferred" ? "ingest-deferred" : ""}">${escapeHTML(item.action)}</span></div><p title="${escapeHTML(target)}">${escapeHTML(target)}</p><small>${escapeHTML(date(when))} · ${escapeHTML(item.batch)}</small><p class="ingest-record-source">来源：${escapeHTML(source)}</p><p class="ingest-record-reason">${escapeHTML(item.reason || "")}</p></article>`;
+        return `<article class="ingest-record"><div class="ingest-record-heading"><strong>${escapeHTML(name)}</strong><span class="badge ${ingestBadgeClass(item)}">${escapeHTML(item.action)}</span></div><p title="${escapeHTML(target)}">${escapeHTML(target)}</p><small>${escapeHTML(date(when))} · ${escapeHTML(item.batch)}</small><p class="ingest-record-source">来源：${escapeHTML(source)}</p><p class="ingest-record-reason">${escapeHTML(item.reason || "")}</p></article>`;
       }).join("")
     : '<p class="small-note">还没有已完成的入库记录。</p>';
   $("#modal-content").innerHTML =
@@ -953,6 +1180,7 @@ function setPage(page, push = true) {
   document.title = settings ? "设置 · 字库" : "字库 · Local Fonts Manager";
   if (settings) {
     $("#selection-bar").hidden = true;
+    if ($("#sticky-bar")) $("#sticky-bar").hidden = true;
     $$("#main-nav .nav-item, #collections-nav .nav-item").forEach((button) =>
       button.classList.remove("active"),
     );
@@ -1032,14 +1260,26 @@ window.addEventListener(
     else setPage("library", false);
   }),
 );
+function syncLanguageNav() {
+  const current = $("#language-filter").value;
+  $$("#language-nav .nav-item").forEach((btn) =>
+    btn.classList.toggle("active", btn.dataset.language === current),
+  );
+}
 async function resetFilters() {
   $("#search").value = "";
   $("#vendor-filter").value = "";
   $("#language-filter").value = "";
   $("#format-filter").value = "";
+  if ($("#sort-filter")) $("#sort-filter").value = "";
+  state.containsOnly = false;
+  if ($("#contains-filter")) {
+    $("#contains-filter").classList.remove("active");
+    $("#contains-filter").setAttribute("aria-pressed", "false");
+  }
   state.tag = "";
   state.offset = 0;
-  await loadStatus();
+  syncLanguageNav();
   await loadFonts();
 }
 function debounce(action, delay) {
@@ -1074,7 +1314,7 @@ bind("#language-nav", "click", async (e) => {
   setPage("library");
   $("#language-filter").value = button.dataset.language;
   state.offset = 0;
-  await loadStatus();
+  syncLanguageNav();
   await loadFonts();
 });
 $("#search").addEventListener(
@@ -1084,12 +1324,55 @@ $("#search").addEventListener(
     await loadFonts();
   }, 220),
 );
-for (const selector of ["#vendor-filter", "#language-filter", "#format-filter"])
+for (const selector of ["#vendor-filter", "#language-filter", "#format-filter", "#sort-filter"])
   bind(selector, "change", async () => {
     state.offset = 0;
-    await loadStatus();
+    syncLanguageNav();
     await loadFonts();
   });
+bind("#contains-filter", "click", async () => {
+  state.containsOnly = !state.containsOnly;
+  $("#contains-filter").classList.toggle("active", state.containsOnly);
+  $("#contains-filter").setAttribute("aria-pressed", String(state.containsOnly));
+  state.offset = 0;
+  await loadFonts();
+});
+bind("#active-filters", "click", async (e) => {
+  const btn = e.target.closest("[data-remove-filter]");
+  if (!btn) return;
+  const key = btn.dataset.removeFilter;
+  if (key === "q") $("#search").value = "";
+  else if (key === "vendor") $("#vendor-filter").value = "";
+  else if (key === "language") $("#language-filter").value = "";
+  else if (key === "format") $("#format-filter").value = "";
+  else if (key === "tag") {
+    state.tag = "";
+    $("#tag-filter").value = "";
+  } else if (key === "contains") {
+    state.containsOnly = false;
+    $("#contains-filter").classList.remove("active");
+    $("#contains-filter").setAttribute("aria-pressed", "false");
+  }
+  state.offset = 0;
+  syncLanguageNav();
+  await loadFonts();
+});
+bind("#limit-filter", "change", async (e) => {
+  state.limit = Number(e.target.value) || 24;
+  state.offset = 0;
+  savePrefs();
+  await loadFonts();
+});
+bind("#page-input", "change", async (e) => {
+  const totalPages = Math.max(1, Math.ceil(state.total / state.limit));
+  const target = Math.min(totalPages, Math.max(1, Number(e.target.value) || 1));
+  e.target.value = String(target);
+  const nextOffset = (target - 1) * state.limit;
+  if (nextOffset === state.offset) return;
+  state.offset = nextOffset;
+  await loadFonts();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+});
 for (const selector of ["#clear-filters", "#empty-reset"])
   bind(selector, "click", resetFilters);
 bind("#prev-page", "click", async () => {
@@ -1103,6 +1386,12 @@ bind("#next-page", "click", async () => {
   window.scrollTo({ top: 0, behavior: "smooth" });
 });
 bind("#font-grid", "click", async (e) => {
+  const copyBtn = e.target.closest("[data-copy-name]");
+  if (copyBtn) {
+    await copyText(copyBtn.dataset.copyName);
+    toast(`已复制：${copyBtn.dataset.copyName}`);
+    return;
+  }
   const star = e.target.closest("[data-favorite]");
   if (star) {
     await toggleFavorite(star.dataset.favorite);
@@ -1121,6 +1410,7 @@ bind("#font-grid", "click", async (e) => {
     syncSelection();
     return;
   }
+  if (e.target.closest(".select-hit")) return;
   const detail =
     e.target.closest("[data-detail]") || e.target.closest(".specimen");
   if (detail) await openDetails(detail.dataset.detail || detail.dataset.fontId);
@@ -1203,15 +1493,26 @@ bind("#recognition-button", "click", () =>
 bind("#close-modal", "click", closeModal);
 bind("#close-drawer", "click", closeDrawer);
 bind("#drawer-overlay", "click", closeDrawer);
+function setPreviewDark(dark) {
+  state.darkPreview = dark;
+  document.body.classList.toggle("preview-dark", dark);
+  $("#dark-preview").classList.toggle("active", dark);
+  $("#light-preview").classList.toggle("active", !dark);
+  savePrefs();
+}
 bind("#grid-view", "click", () => {
+  state.layout = "grid";
   $("#font-grid").classList.remove("list");
   $("#grid-view").classList.add("active");
   $("#list-view").classList.remove("active");
+  savePrefs();
 });
 bind("#list-view", "click", () => {
+  state.layout = "list";
   $("#font-grid").classList.add("list");
   $("#list-view").classList.add("active");
   $("#grid-view").classList.remove("active");
+  savePrefs();
 });
 bind("#font-size", "input", (e) => {
   state.size = Number(e.target.value);
@@ -1220,31 +1521,51 @@ bind("#font-size", "input", (e) => {
     state.size + "px",
   );
   $("#font-size-value").textContent = state.size + " px";
+  if ($("#sticky-size-label")) $("#sticky-size-label").textContent = state.size + " px";
+  savePrefs();
 });
-bind("#light-preview", "click", () => {
-  document.body.classList.remove("preview-dark");
-  $("#light-preview").classList.add("active");
-  $("#dark-preview").classList.remove("active");
-});
-bind("#dark-preview", "click", () => {
-  document.body.classList.add("preview-dark");
-  $("#dark-preview").classList.add("active");
-  $("#light-preview").classList.remove("active");
-});
+if ($("#letter-spacing")) {
+  bind("#letter-spacing", "change", (e) => {
+    state.tracking = e.target.value;
+    document.documentElement.style.setProperty("--sample-tracking", state.tracking);
+    savePrefs();
+  });
+}
+bind("#light-preview", "click", () => setPreviewDark(false));
+bind("#dark-preview", "click", () => setPreviewDark(true));
 const updatePreview = debounce(async () => {
+  if (state.containsOnly) {
+    state.offset = 0;
+    await loadFonts();
+    return;
+  }
   renderCards();
   $("#active-filter").textContent = state.auto ? "按语言自动试字" : "";
-}, 350);
+}, 320);
 $("#preview-text").addEventListener("input", () => {
   state.auto = false;
+  if ($("#sticky-preview-text")) $("#sticky-preview-text").value = $("#preview-text").value;
   $$(".preset").forEach((b) => b.classList.remove("active"));
   updatePreview();
 });
+if ($("#sticky-preview-text")) {
+  $("#sticky-preview-text").addEventListener("input", (e) => {
+    state.auto = false;
+    $("#preview-text").value = e.target.value;
+    $$(".preset").forEach((b) => b.classList.remove("active"));
+    updatePreview();
+  });
+}
+if ($("#back-to-top")) {
+  bind("#back-to-top", "click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+}
 $$(".preset").forEach(
   (button) =>
     (button.onclick = () => {
       state.auto = button.dataset.sample === "auto";
-      $("#preview-text").value = samples[button.dataset.sample] || samples.zh;
+      const val = samples[button.dataset.sample] || samples.zh;
+      $("#preview-text").value = val;
+      if ($("#sticky-preview-text")) $("#sticky-preview-text").value = val;
       $$(".preset").forEach((b) => b.classList.toggle("active", b === button));
       updatePreview();
     }),
@@ -1271,16 +1592,31 @@ $("#modal-content").addEventListener(
   }),
 );
 document.addEventListener("keydown", (e) => {
+  const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
   if (e.key === "Escape" && !$("#detail-drawer").hidden && !$("#modal").open)
     closeDrawer();
   if (
     e.key === "/" &&
-    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) &&
+    !inInput &&
     !$("#modal").open &&
     !$("#library-page").hidden
   ) {
     e.preventDefault();
     $("#search").focus();
+  }
+  if (
+    !inInput &&
+    !$("#modal").open &&
+    $("#detail-drawer").hidden &&
+    !$("#library-page").hidden
+  ) {
+    if (e.key === "ArrowLeft" && !$("#prev-page").disabled) {
+      e.preventDefault();
+      $("#prev-page").click();
+    } else if (e.key === "ArrowRight" && !$("#next-page").disabled) {
+      e.preventDefault();
+      $("#next-page").click();
+    }
   }
   if (e.key === "Tab" && !$("#detail-drawer").hidden && !$("#modal").open) {
     const focusable = $$(
@@ -1350,9 +1686,29 @@ async function syncInboxIndex() {
   }
 }
 
+function initStickyObserver() {
+  const controls = $(".preview-controls");
+  const sticky = $("#sticky-bar");
+  if (!controls || !sticky) return;
+  if ($("#sticky-preview-text")) $("#sticky-preview-text").value = $("#preview-text").value;
+  const stickyObserver = new IntersectionObserver(
+    (entries) => {
+      const visible = entries[0]?.isIntersecting ?? true;
+      const shouldShow = !visible && !$("#library-page").hidden;
+      sticky.hidden = !shouldShow;
+    },
+    { threshold: 0 },
+  );
+  stickyObserver.observe(controls);
+}
+
 async function initialize() {
+  applyPrefs();
   await loadStatus();
+  restoreFromURL();
+  syncLanguageNav();
   await loadFonts();
+  initStickyObserver();
   if (location.pathname === "/settings") await showSettings(false);
   if (state.status.indexing || !state.status.total) beginPolling();
   void syncInboxIndex();

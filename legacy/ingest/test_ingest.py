@@ -223,5 +223,35 @@ class IngestTests(unittest.TestCase):
         entries=json.loads(re.search(r'const data=(.*?);const \$=',page,re.S).group(1))
         self.assertEqual(entries[0]['a'],'保留');self.assertNotIn('deleted_at',entries[0])
 
+    def test_ps_name_inverted_index_content_sig_and_incremental_refresh_ttl(self):
+        # 1. 入库首份字体，校验 file_ps_names 与 content_sig 写入
+        first = self.worker.inbox / 'a.ttf'
+        make_font(first, family='Dedup Demo', revision=1)
+        r1 = self.process(first)
+        self.assertEqual(r1['action'], '入库')
+        self.assertTrue(r1.get('content_sig'))
+        self.assertEqual(
+            self.worker.db.execute("SELECT count(*) FROM file_ps_names WHERE ps_name='dedupdemo-regular'").fetchone()[0],
+            1,
+        )
+
+        # 2. 同字形/同表结构仅修改版本号（导致字节不同但核心字形与 cmap 校验和一致）：应保留并给出 L2 相似提示
+        second = self.worker.inbox / 'b.ttf'
+        make_font(second, family='Dedup Demo', revision=1)
+        from fontTools.ttLib import TTFont
+        with TTFont(second) as font:
+            font['name'].setName('Repackaged Note', 10, 3, 1, 0x0409)
+            font.save(second)
+        r2 = self.process(second)
+        self.assertEqual(r2['action'], '入库')
+        self.assertTrue(r2.get('same_name_versions'))
+        self.assertTrue(r2.get('similar_versions'))
+        self.assertTrue(any('结构一致' in w for w in r2['warnings']))
+
+        # 3. 刷新防抖 TTL：短时间内 force=False 应跳过全量扫描
+        self.assertTrue(self.worker.refresh(force=True))
+        self.assertFalse(self.worker.refresh(force=False))
+        self.assertEqual(self.worker.db.execute('SELECT count(*) FROM files').fetchone()[0], 2)
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

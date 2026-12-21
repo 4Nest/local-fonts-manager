@@ -91,11 +91,15 @@ window.FontRecognition = (() => {
     }
     container.innerHTML = state.results
       .map(
-        (row) => `<article class="recognition-result">
-          <div class="recognition-result-heading"><div><h3>${escapeHTML(row.family)}</h3><p>${escapeHTML(row.style || row.filename)}${row.face ? ` · 字面 ${row.face + 1}` : ""}</p></div><strong>${Number(row.score).toFixed(1)}<small> 相似度</small></strong></div>
+        (row) => {
+          const pct = Math.max(0, Math.min(100, Number(row.score) || 0));
+          return `<article class="recognition-result">
+          <div class="recognition-result-heading"><div><h3>${escapeHTML(row.family)}</h3><p>${escapeHTML(row.style || row.filename)}${row.face ? ` · 字面 ${row.face + 1}` : ""}</p></div><strong>${pct.toFixed(1)}<small>相似度</small></strong></div>
+          <div class="recognition-score-track" aria-hidden="true"><div class="recognition-score-fill" style="width:${pct}%"></div></div>
           ${ui.specimenHTML(row, state.resultText, "recognition-specimen", row.face)}
           <div class="recognition-result-footer"><span class="badge">${escapeHTML(row.format)}</span><button class="button" data-recognition-detail="${row.id}" data-face="${row.face}">查看详情</button></div>
-        </article>`,
+        </article>`;
+        },
       )
       .join("");
     ui.observePreviews(container);
@@ -256,7 +260,10 @@ window.FontRecognition = (() => {
         language: $("#recognition-language").value,
       });
       state.text = result.text;
-      if ($("#recognition-text")) $("#recognition-text").value = result.text;
+      if ($("#recognition-text")) {
+        $("#recognition-text").value = result.text;
+        $("#recognition-text").focus();
+      }
       state.results = [];
       state.resultText = "";
       renderResults();

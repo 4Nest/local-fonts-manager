@@ -73,6 +73,13 @@
           <circle cx="16" cy="12" r="2" />
           <circle cx="10" cy="18" r="2" />
         </symbol>
+        <symbol id="i-copy" viewBox="0 0 24 24">
+          <rect x="9" y="9" width="11" height="11" rx="2" />
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+        </symbol>
+        <symbol id="i-arrow-up" viewBox="0 0 24 24">
+          <path d="M12 19V5m-6 6 6-6 6 6" />
+        </symbol>
       </defs>
     </svg>
     <aside class="sidebar" id="sidebar">
@@ -181,6 +188,15 @@
               aria-label="预览字号"
             /><output id="font-size-value">36 px</output
             ><span class="control-divider"></span
+            ><label class="spacing-control"
+              ><span>字距</span
+              ><select id="letter-spacing" aria-label="试字字距">
+                <option value="0">标准</option>
+                <option value="-0.03em">紧凑</option>
+                <option value="0.06em">疏朗</option>
+                <option value="0.14em">标题宽距</option>
+              </select></label
+            ><span class="control-divider"></span
             ><button
               class="swatch light active"
               id="light-preview"
@@ -196,13 +212,32 @@
           </div>
         </div>
       </section>
+      <div id="sticky-bar" class="sticky-bar" hidden aria-label="快捷试字条">
+        <input
+          id="sticky-preview-text"
+          type="text"
+          maxlength="300"
+          placeholder="输入你想预览的文字…"
+          aria-label="快捷试字文本"
+        />
+        <span class="sticky-meta" id="sticky-size-label">36 px</span>
+        <button
+          type="button"
+          class="icon-button"
+          id="back-to-top"
+          title="回到顶部"
+          aria-label="回到顶部"
+        >
+          <svg><use href="#i-arrow-up" /></svg>
+        </button>
+      </div>
       <section class="filter-bar" aria-label="字体筛选">
         <label class="search-field"
           ><svg><use href="#i-search" /></svg
           ><input
             type="search"
             id="search"
-            placeholder="搜索字族、文件名、别名…"
+            placeholder="搜索字族、文件名、别名（简繁互通）"
             aria-label="搜索字体"
           /><kbd>/</kbd></label
         ><select id="vendor-filter" aria-label="厂商">
@@ -211,6 +246,14 @@
           <option value="">全部语言</option></select
         ><select id="format-filter" aria-label="格式">
           <option value="">全部格式</option></select
+        ><button
+          type="button"
+          class="toggle-chip"
+          id="contains-filter"
+          aria-pressed="false"
+          title="仅显示完整支持当前试字文本的字体"
+        >
+          不缺字</button
         ><button
           class="icon-button"
           id="clear-filters"
@@ -231,11 +274,23 @@
         </button>
       </div>
       <div class="results-bar">
-        <div>
+        <div class="results-summary" aria-live="polite">
           <span id="results-count">正在读取字体目录…</span
           ><span id="active-filter"></span>
+          <div id="active-filters" class="active-filters" hidden></div>
         </div>
         <div class="result-actions">
+          <select id="sort-filter" class="compact-select" aria-label="排序方式">
+            <option value="">智能排序</option>
+            <option value="family">按字族名</option>
+            <option value="size_desc">文件从大到小</option>
+            <option value="size_asc">文件从小到大</option>
+          </select>
+          <select id="limit-filter" class="compact-select" aria-label="每页显示数量">
+            <option value="24">24 / 页</option>
+            <option value="48">48 / 页</option>
+            <option value="72">72 / 页</option>
+          </select>
           <button class="text-button" id="select-page">选择本页</button
           ><button class="text-button" id="refresh-button">
             <svg><use href="#i-refresh" /></svg>刷新目录
@@ -245,27 +300,39 @@
               class="icon-button active"
               id="grid-view"
               aria-label="卡片视图"
+              title="卡片视图"
             >
               <svg><use href="#i-grid" /></svg></button
-            ><button class="icon-button" id="list-view" aria-label="列表视图">
+            ><button
+              class="icon-button"
+              id="list-view"
+              aria-label="列表视图"
+              title="列表视图"
+            >
               <svg><use href="#i-list" /></svg>
             </button>
           </div>
         </div>
       </div>
+      <div id="loading-bar" class="loading-bar" hidden role="progressbar" aria-label="正在加载字体列表"></div>
       <div id="error-banner" class="error-banner" hidden role="alert"></div>
       <section id="font-grid" class="font-grid" aria-label="字体预览"></section>
       <div id="empty-state" class="empty-state" hidden>
         <div class="empty-symbol">字</div>
         <h2>没有找到匹配的字体</h2>
-        <p>换个关键词，或调整厂商、语言与格式筛选。</p>
+        <p>换个关键词，或调整厂商、语言、格式与不缺字筛选。</p>
         <button class="button" id="empty-reset">清除筛选</button>
       </div>
       <footer class="pagination">
         <span id="page-info"></span>
-        <div>
+        <div class="pagination-controls">
           <button id="prev-page" class="button" disabled>上一页</button
-          ><span id="page-number">1</span
+          ><label class="page-jump" aria-label="跳转页码"
+            ><input id="page-input" type="number" min="1" value="1" /><span
+              id="page-number"
+              class="page-total"
+              >/ 1</span
+            ></label
           ><button id="next-page" class="button" disabled>下一页</button>
         </div>
       </footer>

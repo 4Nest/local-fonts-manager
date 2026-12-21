@@ -328,3 +328,27 @@ def test_ingest_activity_routes(library):
         report = client.get("/ingest/report")
         assert report.status_code == 200
         assert report.text == "<h1>自动入库记录</h1>"
+
+
+def test_search_sort_and_contains_route(library):
+    with TestClient(create_app(library.settings)) as client:
+        contains_res = client.get("/api/fonts", params={"contains": "山海"})
+        assert contains_res.status_code == 200
+        assert contains_res.json()["total"] == 2
+        assert all(item["family"] != "Test Sans" for item in contains_res.json()["items"])
+        sorted_res = client.get("/api/fonts", params={"sort": "size_desc"})
+        assert sorted_res.status_code == 200
+        assert sorted_res.json()["total"] == 3
+        assert client.get("/api/fonts", params={"sort": "invalid"}).status_code == 400
+        home = client.get("/")
+        assert home.status_code == 200
+        for hook in (
+            'id="sort-filter"',
+            'id="contains-filter"',
+            'id="limit-filter"',
+            'id="active-filters"',
+            'id="sticky-bar"',
+            'id="page-input"',
+            'id="letter-spacing"',
+        ):
+            assert hook in home.text

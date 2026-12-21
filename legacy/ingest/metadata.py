@@ -34,9 +34,10 @@ def inventory(path):
             with path.open('rb') as raw, TTFont(raw, fontNumber=index if is_collection else -1, lazy=True,
                         recalcBBoxes=False, recalcTimestamp=False) as font:
                 names = collections.defaultdict(list)
+                localized = []
                 lang_ids = set()
                 for rec in font['name'].names:
-                    if rec.nameID not in {0, 1, 2, 4, 6, 8, 9, 16, 17}:
+                    if rec.nameID not in {0, 1, 2, 4, 5, 6, 8, 9, 11, 12, 13, 14, 16, 17}:
                         continue
                     try:
                         val = rec.toUnicode().replace('\x00', '').strip()
@@ -44,13 +45,15 @@ def inventory(path):
                         continue
                     if not val:
                         continue
-                    if rec.nameID in {0, 8, 9}:
+                    if rec.nameID in {0, 8, 9, 11, 12, 13, 14}:
                         val = val[:600]
                     if val not in names[str(rec.nameID)]:
                         names[str(rec.nameID)].append(val)
+                    if rec.nameID in {1, 16}:
+                        localized.append([rec.nameID, rec.platformID, rec.langID, val])
                     if rec.platformID == 3:
                         lang_ids.add(rec.langID)
-                face = dict(names=dict(names), name_languages=sorted(lang_ids))
+                face = dict(names=dict(names), localized_names=localized, name_languages=sorted(lang_ids))
                 if 'OS/2' in font:
                     os2 = font['OS/2']
                     vendor = os2.achVendID

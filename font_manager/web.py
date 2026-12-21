@@ -278,10 +278,14 @@ def create_app(settings=None):
         favorite: bool = False,
         collection: int | None = None,
         tag: str = "",
+        sort: str = "",
+        contains: str = Query("", max_length=300),
         limit: int = Query(36, ge=1, le=100),
         offset: int = Query(0, ge=0),
     ):
-        return library.search(q, vendor, language, format, favorite, collection, tag, limit, offset)
+        return library.search(
+            q, vendor, language, format, favorite, collection, tag, limit, offset, sort=sort, contains=contains
+        )
 
     @app.get("/api/fonts/{font_id}")
     def details(font_id: str, face: int = Query(0, ge=0), text: str = Query("", max_length=2000)):

@@ -66,6 +66,8 @@ def test_authenticated_streamable_http_mcp(library):
             await session.initialize()
             result = await session.call_tool("search_fonts", {"language": "西文"})
             assert not result.isError and result.structuredContent["total"] == 1
+            contains = await session.call_tool("search_fonts", {"contains": "山海", "sort": "family"})
+            assert not contains.isError and contains.structuredContent["total"] == 2
             font = result.structuredContent["items"][0]
             result = await session.call_tool(
                 "organize_fonts", {"font_ids": [font["id"]], "tags": ["远程Hermes"]}

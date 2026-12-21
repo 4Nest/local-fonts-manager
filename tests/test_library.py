@@ -188,3 +188,62 @@ def test_ingest_log_tail_and_unmounted_state(library, tmp_path):
     assert library.ingest_log()["message"] == "日志尚未生成"
     with pytest.raises(ValueError, match="1–500"):
         library.ingest_log(501)
+
+
+def test_fts_search_t2s_compact_relevance_sort_and_contains(tmp_path):
+    from tests.conftest import make_font
+
+    root = tmp_path / "fonts"
+    f1 = root / "完整包/Adobe/简繁/Source Han Sans/SourceHanSans.ttf"
+    f2 = root / "完整包/方正/简体/方正蘭亭黑/FZLanTingHei.ttf"
+    f3 = root / "完整包/其他/西文/Path Mention/SourceHanRef.ttf"
+    make_font(f1, "Source Han Sans", "山海之间蘭亭")
+    make_font(f2, "方正蘭亭黑", "山海之间")
+    make_font(f3, "Plain Serif", "")
+
+    records = [
+        {"p": f1.relative_to(root).as_posix(), "a": "保留", "v": "Adobe", "l": "简繁", "f": "Source Han Sans", "s": 200, "names": "思源黑體"},
+        {"p": f2.relative_to(root).as_posix(), "a": "保留", "v": "方正", "l": "简体", "f": "方正蘭亭黑", "s": 100, "names": "FZLanTingHei"},
+        {"p": f3.relative_to(root).as_posix(), "a": "保留", "v": "其他", "l": "西文", "f": "Plain Serif", "s": 50, "names": ""},
+    ]
+    (root / "字体目录.html").write_text("<script>const data=" + json.dumps(records, ensure_ascii=False) + ";const $=1</script>")
+    (root / "待入库").mkdir()
+    from font_manager.config import Settings
+
+    service = Library(Settings(root=root, state=tmp_path / "state"))
+    service.refresh()
+
+    # 1. 简繁互通：简体搜繁体字族与别名、繁体搜简体
+    assert service.search("兰亭")["items"][0]["family"] == "方正蘭亭黑"
+    assert service.search("思源黑体")["items"][0]["family"] == "Source Han Sans"
+    assert service.search("蘭亭")["items"][0]["family"] == "方正蘭亭黑"
+
+    # 2. 紧凑折叠与相关性排序：字族精确/前缀匹配优于路径命中
+    hits = service.search("SourceHan")["items"]
+    assert hits[0]["family"] == "Source Han Sans"
+    assert service.search("Source-Han")["items"][0]["family"] == "Source Han Sans"
+
+    # 3. 排序参数
+    assert [r["family"] for r in service.search(sort="size_desc")["items"]] == [
+        "Source Han Sans", "方正蘭亭黑", "Plain Serif"
+    ]
+    assert [r["family"] for r in service.search(sort="size_asc")["items"]] == [
+        "Plain Serif", "方正蘭亭黑", "Source Han Sans"
+    ]
+
+    # 4. 不缺字筛选 + font_coverage 缓存回填
+    zh_only = service.search(contains="山海")
+    assert {r["family"] for r in zh_only["items"]} == {"Source Han Sans", "方正蘭亭黑"}
+    assert len(service.get_coverage_map()) == 3
+    # 再次筛选仅命中有“蘭亭”的字体
+    trad_only = service.search(contains="蘭亭")
+    assert [r["family"] for r in trad_only["items"]] == ["Source Han Sans"]
+
+    # 5. status 缓存与标注变更失效
+    s1 = service.status()
+    s2 = service.status()
+    assert s1["total"] == s2["total"] == 3
+    service.annotate([hits[0]["id"]], tags=["标题", "正文字体"])
+    s3 = service.status()
+    assert {t["name"] for t in s3["tags"]} == {"标题", "正文字体"}
+    assert service.search(tag="标题")["total"] == 1

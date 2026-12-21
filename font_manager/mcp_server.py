@@ -36,11 +36,15 @@ def create_mcp(library: Library):
         favorite: bool = False,
         collection: int | None = None,
         tag: str = "",
+        sort: str = "",
+        contains: Annotated[str, Field(max_length=300)] = "",
         limit: Annotated[int, Field(ge=1, le=100)] = 30,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> dict[str, object]:
-        """按名称、文件名或别名搜索；支持厂商、语言、格式、收藏、选集与标签过滤和分页。"""
-        return library.search(query, vendor, language, format, favorite, collection, tag, limit, offset)
+        """按名称、文件名或别名搜索（支持简繁互通与相关性排序）；支持厂商、语言、格式、收藏、选集、标签与不缺字文本过滤。"""
+        return library.search(
+            query, vendor, language, format, favorite, collection, tag, limit, offset, sort=sort, contains=contains
+        )
 
     @mcp.tool(annotations=READ)
     def font_details(font_id: str, face: int = 0) -> dict[str, object]:

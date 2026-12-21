@@ -288,3 +288,40 @@ def test_image_validation_and_ocr_multipart_route(library, monkeypatch):
         assert client.post(
             "/api/recognition/ocr", files={"file": ("broken.png", b"bad", "image/png")}
         ).status_code == 400
+
+
+def test_recognition_caches_coverage_and_skips_missing_fonts_on_second_run(library, monkeypatch):
+    manager = RecognitionManager(library, workers=1)
+    source = library.path(library.search("测试中文")["items"][0]["id"])
+    data = rendered_png(manager, source, "山海")
+    try:
+        # 第一次识别：全库无缓存，扫描后应自动回填全部 3 个字体（共 4 个字面）的 coverage 缓存
+        first = wait_job(manager, manager.create(data, "山海")["id"])
+        assert first["status"] == "completed", first["error"]
+        assert first["matched"] == 2
+        assert first["skipped_missing"] == 2
+        cov = library.get_coverage_map()
+        assert sum(len(faces) for faces in cov.values()) == 4
+
+        # 第二次识别：纯西文字体与 TTC 的 face=0 应在主进程直接被 Bloom Filter 过滤掉，不进入 worker 批次
+        submitted_faces = []
+        orig_batches = manager._batches
+
+        def spy_batches(job, candidates, required, coverage_map):
+            for batch in orig_batches(job, candidates, required, coverage_map):
+                for _, cand, _, face_indices, _ in batch:
+                    submitted_faces.append((cand["family"], face_indices))
+                yield batch
+
+        monkeypatch.setattr(manager, "_batches", spy_batches)
+        second = wait_job(manager, manager.create(data, "山海")["id"])
+        assert second["status"] == "completed", second["error"]
+        assert second["matched"] == 2
+        assert second["skipped_missing"] == 2
+        assert second["results"] == first["results"]
+        # 纯西文字体 Test Sans 已被主进程直接跳过，TTC 仅传入 face=1
+        assert all(family != "Test Sans" for family, _ in submitted_faces)
+        ttc_entry = next(faces for family, faces in submitted_faces if family == "合集")
+        assert ttc_entry == [1]
+    finally:
+        manager.close()
